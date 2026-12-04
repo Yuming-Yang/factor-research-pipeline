@@ -143,7 +143,7 @@ The order is specific to this panel: the true model is linear, the factors are i
 
 ### What selection does, and what the statistics say about it
 
-`uv run python scripts/overfitting_demo.py` (about 15 seconds). Two panels of 300 assets and 240 months. In each, 40 factors are each traded as a long-short quantile portfolio and the best is picked.
+`uv run python scripts/overfitting_demo.py` (run times are in the README Quick start). Two panels of 300 assets and 240 months. In each, 40 factors are each traded as a long-short quantile portfolio and the best is picked.
 
 | | 40 noise factors | 2 real + 38 noise |
 | --- | --- | --- |

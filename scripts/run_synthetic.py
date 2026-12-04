@@ -3,7 +3,7 @@
     uv run python scripts/run_synthetic.py
 
 500 assets, 240 months, 2 planted factors, 10 noise factors, and a quarterly reported
-version of the strong factor. Takes about 20 seconds.
+version of the strong factor. Takes under a minute; see the README for measured times.
 """
 
 from __future__ import annotations
