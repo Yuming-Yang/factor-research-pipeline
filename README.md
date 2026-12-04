@@ -29,7 +29,7 @@ uv run python scripts/overfitting_demo.py
 uv run python scripts/run_synthetic.py
 ```
 
-The first script prints the table above (about 15 seconds). The second runs the whole pipeline on one synthetic panel and prints the tables in the Results section (about 20 seconds). Neither needs any data or credentials.
+The first script prints the table above (about 55 to 60 seconds on an 8-core Linux machine). The second runs the whole pipeline on one synthetic panel and prints the tables in the Results section (about 40 to 45 seconds on the same machine). Run times vary with hardware. Neither needs any data or credentials.
 
 ## What it does
 
