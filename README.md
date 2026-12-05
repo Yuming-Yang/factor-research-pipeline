@@ -2,6 +2,34 @@
 
 A factor research pipeline, from signal to portfolio, in which every step carries its own evidence against overfitting, and which is checked on synthetic data with a known answer before it is pointed at real data.
 
+## Research stack
+
+This repository is the entry point for three public research repositories:
+
+```mermaid
+flowchart LR
+    FRP["factor-research-pipeline<br/>signals, combination, backtest, stats"]
+    MVO["robust-mvo<br/>covariance shrinkage, risk model, MVO"]
+    BBS["backtest-bias-suite (btbias)<br/>eight-trap backtest engine test suite"]
+
+    FRP -->|"runtime dep (pyproject.toml)"| MVO
+    FRP -.->|"dev/test dep (pyproject.toml)"| BBS
+```
+
+- [`factor-research-pipeline`](https://github.com/Yuming-Yang/factor-research-pipeline) (this repo) — builds panels, screens and combines factors, runs the backtest engine, and records every trial for deflated Sharpe and PBO checks.
+- [`robust-mvo`](https://github.com/Yuming-Yang/robust-mvo) — runtime dependency imported by `factorpipe` (`combine`, `risk`, `portfolio`) for Ledoit–Wolf covariance shrinkage, the factor risk model, and mean-variance optimization with a degradation chain.
+- [`backtest-bias-suite`](https://github.com/Yuming-Yang/backtest-bias-suite) (`btbias`) — dev/test dependency imported only under `tests/` to verify the pipeline's backtest engine against all eight bias traps (T1–T8). `robust-mvo` and `backtest-bias-suite` are standalone packages with no code dependency on each other.
+
+End-to-end run on synthetic data from a clean environment (requires Python 3.12 and [uv](https://docs.astral.sh/uv/); no WRDS credentials needed):
+
+```bash
+git clone https://github.com/Yuming-Yang/factor-research-pipeline && cd factor-research-pipeline && uv sync && uv run pytest tests/test_engine_bias.py && uv run python scripts/run_synthetic.py
+```
+
+This installs both pinned dependencies, verifies the backtest engine against all eight `backtest-bias-suite` traps, and runs the synthetic pipeline through `robust-mvo` to reproduce the tables in [Results](#results).
+
+## Overfitting demo
+
 Pick the best of 40 strategies and it will look good. This is what the pipeline says about the winner, on a panel where all 40 factors are noise and on one where two of them are real:
 
 | | 40 noise factors | 2 real + 38 noise |
