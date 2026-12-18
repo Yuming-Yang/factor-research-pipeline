@@ -162,6 +162,7 @@ def build(
         industry_asof=crsp_frames.industry_asof,
         industry_universe=None if mode == "legacy" else INDUSTRY_UNIVERSE,
         interrupted=crsp_frames.interrupted,
+        signal_mask="investable" if mode == "legacy" else "tradable",
     )
     history = build_risk_history(panel, STYLES)
     ledger = TrialLedger(Path(ledger_path))

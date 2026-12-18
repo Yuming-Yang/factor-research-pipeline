@@ -50,13 +50,32 @@ MIN_SPECIFIC_HISTORY = 12
 SPECIFIC_FLOOR = 0.25
 
 
+def _row_means(frame: pd.DataFrame) -> pd.Series:
+    """Mean of the values present in each row, summed in column order.
+
+    ``DataFrame.mean(axis=1)`` sums in an order that depends on how the frame is laid out
+    in memory, so a later row can move an earlier mean by one unit in the last place.
+    Here each row is summed on its own, over its own values only.
+    """
+    values = frame.to_numpy(dtype=float)
+    out = np.full(len(values), np.nan)
+    for i, row in enumerate(values):
+        seen = row[~np.isnan(row)]
+        if len(seen):
+            out[i] = np.cumsum(seen)[-1] / len(seen)
+    return pd.Series(out, index=frame.index)
+
+
 def trailing_beta(panel: Panel, window: int = 36, min_periods: int = 12) -> pd.DataFrame:
     """Slope of each asset's return on the equal-weighted market return, trailing.
 
     Row ``t`` uses returns through month ``t``. Assets with too little history are
     missing, which the risk model reads as an average beta.
     """
-    market = panel.returns.mean(axis=1)
+    if panel.signal_mask == "tradable":
+        market = _row_means(panel.returns)
+    else:
+        market = panel.returns.mean(axis=1)
     rolling = panel.returns.rolling(window, min_periods=min_periods)
     covariance = rolling.cov(market)
     variance = market.rolling(window, min_periods=min_periods).var()
@@ -72,7 +91,7 @@ class RiskHistory:
     """
 
     names: list[str]
-    #: Shape (dates, assets, factors). Missing where the asset is not investable.
+    #: Shape (dates, assets, factors). Missing where the asset is not in ``Panel.eligible``.
     exposures: np.ndarray
     #: Shape (dates, factors).
     factor_returns: np.ndarray
@@ -159,8 +178,12 @@ def build_risk_history(panel: Panel, styles: Sequence[str], beta_window: int = 3
 
     With ``panel.industry_asof`` set, the industry dummies vary by date and each month's
     regression uses the columns that are not empty in that month.
+
+    Exposures at ``s`` are set for the assets in ``Panel.eligible``. The regression at
+    ``s`` runs on the assets that have a return in ``s + 1``, which may be fewer, and its
+    output is dated ``s + 1``.
     """
-    investable = panel.investable.to_numpy()
+    investable = panel.eligible.to_numpy()
     n_dates, n_assets = investable.shape
 
     asof = panel.industry_asof is not None

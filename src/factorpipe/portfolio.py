@@ -226,6 +226,7 @@ def backtest_strategy(
     cost_rate: float = 0.0,
     borrow_rate: float = 0.0,
     gap_execution: str | None = None,
+    gap_return: float | None = None,
     **params: Any,
 ) -> StrategyRun:
     """Build positions from a combination's scores and run them through the engine.
@@ -235,9 +236,14 @@ def backtest_strategy(
 
     ``gap_execution`` is required when the panel marks interrupted listings, and is
     checked before anything is recorded; see ``market_from_panel``. It is recorded with
-    the trial when set.
+    the trial when set, as is ``gap_return``.
+
+    On a panel with ``signal_mask="tradable"`` the rule is also needed for any position
+    that meets a month with no return. That is only found while the backtest runs, so
+    ``ExecutionPolicyError`` is then raised after the trial is recorded, and the trial is
+    left without a result. Positions closed under the rule are in ``run.gap_events``.
     """
-    market = market_from_panel(panel, cost_rate, borrow_rate, gap_execution)
+    market = market_from_panel(panel, cost_rate, borrow_rate, gap_execution, gap_return)
     if portfolio not in PORTFOLIOS:
         raise ValueError(f"unknown portfolio {portfolio!r}; choose from {PORTFOLIOS}")
     unknown = set(params) - set(DEFAULTS[portfolio])
@@ -254,6 +260,10 @@ def backtest_strategy(
     }
     if gap_execution is not None:
         recorded["gap_execution"] = gap_execution
+    if gap_return is not None:
+        recorded["gap_return"] = gap_return
+    if panel.signal_mask != "investable":
+        recorded["signal_mask"] = panel.signal_mask
     if panel.industry_asof is not None:
         recorded["industry"] = "asof"
     trial_id = ledger.record(f"portfolio:{portfolio}", recorded, fingerprint(panel))

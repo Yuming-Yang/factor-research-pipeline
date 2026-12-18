@@ -21,6 +21,22 @@ Rules, in the order they apply within a bar ``t``:
 8. The decision function is then called with what is known at the close of ``t``.
 
 A decision made on the last bar is never filled.
+
+With ``Market.explicit_gaps`` set, rule 6 is replaced. The engine then does not look
+ahead to an asset's last bar: a position stays on the books at the close of ``t``, and
+the decision at ``t`` sees it, whether or not the asset has a bar at ``t+1``. When
+``t+1`` comes and an asset that had a price has none:
+
+- a position whose order from ``t`` targets zero is sold at the close of ``t``, the
+  last observed price;
+- a position kept or targeted at a non-zero weight is *held into the gap*. No market
+  return exists for it over ``(t, t+1]``, so the engine applies ``gap_execution`` and
+  raises ``ExecutionPolicyError`` if none was chosen. ``"liquidate_at_last_close"``
+  cancels the order and closes what was held at the close of ``t``: 0% over the bar.
+  ``"assumed_return"`` fills the order at the close of ``t``, applies ``gap_return``
+  and turns the result into cash. Both are assumptions made by the caller. Each event
+  is listed in ``BacktestRun.gap_events`` with the return that was assumed and the
+  cash it added, so assumed profit and loss can be told apart from observed returns.
 """
 
 from __future__ import annotations
@@ -59,8 +75,18 @@ class Market:
     no_short: frozenset = frozenset()
     fill_at: str = "open"
     initial_cash: float = 1.0
+    #: Handle an asset that stops having bars when the gap arrives, not one bar early
+    #: through ``last_bar``. See the module docstring.
+    explicit_gaps: bool = False
+    #: Rule for a position held into a gap; ``None`` raises when one occurs.
+    gap_execution: str | None = None
+    #: Return assumed over the gap bar under ``"assumed_return"``.
+    gap_return: float | None = None
 
     def __post_init__(self) -> None:
+        check_gap_rule(self.gap_execution, self.gap_return)
+        if self.explicit_gaps and len(self.last_bar.dropna()):
+            raise ValueError("explicit_gaps replaces last_bar; pass one or the other")
         if not self.open.index.equals(self.close.index) or not self.open.columns.equals(
             self.close.columns
         ):
@@ -116,6 +142,11 @@ class BacktestRun:
     #: Transaction costs and borrow fees paid per bar, in cash.
     costs: pd.Series
     initial_cash: float
+    #: One row per position held into a gap (``Market.explicit_gaps`` only). ``held_weight``
+    #: is the weight at the close of ``decision_date``, ``target_weight`` the weight asked
+    #: for there. ``assumed_return`` is the caller's assumption for the bar ending at
+    #: ``gap_date`` and ``assumed_pnl`` the cash it added; neither is a market return.
+    gap_events: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=GAP_COLUMNS))
 
     @property
     def returns(self) -> pd.Series:
@@ -128,6 +159,29 @@ class BacktestRun:
         before the strategy had enough history to trade."""
         started = self.turnover.gt(0).cumsum().gt(0)
         return self.returns[started]
+
+
+GAP_COLUMNS = [
+    "decision_date",
+    "gap_date",
+    "asset",
+    "held_weight",
+    "target_weight",
+    "gap_execution",
+    "assumed_return",
+    "assumed_pnl",
+]
+
+
+def check_gap_rule(gap_execution: str | None, gap_return: float | None) -> None:
+    """Reject a gap rule that is unknown, or whose assumed return is missing or stray."""
+    if gap_execution is not None and gap_execution not in GAP_EXECUTION:
+        raise ValueError(f"unknown gap_execution {gap_execution!r}; choose from {GAP_EXECUTION}")
+    if gap_execution == "assumed_return":
+        if gap_return is None or not np.isfinite(gap_return) or gap_return < -1.0:
+            raise ValueError("assumed_return needs a finite gap_return of at least -1")
+    elif gap_return is not None:
+        raise ValueError("gap_return is only read with gap_execution='assumed_return'")
 
 
 Decide = Callable[[pd.Timestamp, Snapshot], "pd.Series | None"]
@@ -159,6 +213,8 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
     pending: np.ndarray | None = None
     navs, held, turnover, costs = [], [], [], []
     fills: list[pd.DataFrame] = []
+    gap_events: list[pd.DataFrame] = []
+    weights = np.zeros(n_assets)
 
     for i, t in enumerate(dates):
         if dividends is not None:
@@ -167,6 +223,58 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
             shares = shares * splits[i]
 
         traded, paid = 0.0, 0.0
+        gap = np.zeros(n_assets, dtype=bool)
+        # Cash from a gap rule that lands after this bar's orders are sized and filled.
+        after_fills = 0.0
+        if market.explicit_gaps:
+            gap = np.isnan(opens[i]) & np.isnan(closes[i]) & ~np.isnan(last_close)
+            gap &= (shares != 0.0) | (False if pending is None else pending != 0.0)
+        if gap.any():
+            # Orders are sized from the value before any fill, as in the block below.
+            nav_gap = cash + _value(shares, last_close).sum()
+            asked = weights if pending is None else pending
+            exits = gap & (asked == 0.0)
+            cash += float(_value(shares, last_close)[exits].sum())
+            shares = np.where(exits, 0.0, shares)
+            into = gap & ~exits
+            if into.any():
+                if market.gap_execution is None:
+                    raise ExecutionPolicyError(
+                        f"{int(into.sum())} positions decided at {dates[i - 1].date()} have no "
+                        f"return at {t.date()}, for example {list(assets[into][:5])}; pass "
+                        f"gap_execution to choose how they are closed {GAP_EXECUTION}"
+                    )
+                price = np.where(into, last_close, 1.0)
+                cash += float(np.where(into, shares * price, 0.0).sum())
+                assumed = 0.0
+                pnl = np.zeros(n_assets)
+                if market.gap_execution == "assumed_return":
+                    assumed = float(market.gap_return)
+                    wanted = shares if pending is None else pending * nav_gap / price
+                    notional = np.where(into, (wanted - shares) * price, 0.0)
+                    cost = market.cost_rate * float(np.abs(notional).sum())
+                    pnl = np.where(into, wanted * price * assumed, 0.0)
+                    traded += float(np.abs(notional).sum()) / abs(nav_gap)
+                    paid += cost
+                    after_fills = float(pnl.sum()) - cost
+                shares = np.where(into, 0.0, shares)
+                gap_events.append(
+                    pd.DataFrame(
+                        {
+                            "decision_date": dates[i - 1],
+                            "gap_date": t,
+                            "asset": assets[into],
+                            "held_weight": weights[into],
+                            "target_weight": asked[into],
+                            "gap_execution": market.gap_execution,
+                            "assumed_return": assumed,
+                            "assumed_pnl": pnl[into],
+                        }
+                    )
+                )
+            if pending is not None:
+                pending = np.where(gap, 0.0, pending)
+
         if pending is not None:
             price = opens[i] if market.fill_at == "open" else closes[i]
             tradable = ~np.isnan(price)
@@ -182,7 +290,7 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
                 cost = market.cost_rate * np.abs(notional[fill])
                 shares = np.where(fill, wanted, shares)
                 cash -= float(notional[fill].sum() + cost.sum())
-                traded = float(np.abs(notional[fill]).sum()) / abs(nav_fill)
+                traded += float(np.abs(notional[fill]).sum()) / abs(nav_fill)
                 paid += float(cost.sum())
                 fills.append(
                     pd.DataFrame(
@@ -196,6 +304,7 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
                     )
                 )
             pending = None
+        cash += after_fills
 
         last_close = np.where(np.isnan(closes[i]), last_close, closes[i])
         gone = last_bar == i
@@ -218,7 +327,9 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
 
     columns = ["date", "asset", "quantity", "price", "cost"]
     trades = pd.concat(fills, ignore_index=True) if fills else pd.DataFrame(columns=columns)
+    events = pd.concat(gap_events, ignore_index=True) if gap_events else None
     return BacktestRun(
+        gap_events=pd.DataFrame(columns=GAP_COLUMNS) if events is None else events[GAP_COLUMNS],
         nav=pd.Series(navs, index=dates, name="nav"),
         weights=pd.DataFrame(np.array(held), index=dates, columns=assets),
         trades=trades[columns],
@@ -233,6 +344,7 @@ def market_from_panel(
     cost_rate: float = 0.0,
     borrow_rate: float = 0.0,
     gap_execution: str | None = None,
+    gap_return: float | None = None,
 ) -> Market:
     """Turn a panel of monthly total returns into a market the engine can trade.
 
@@ -251,9 +363,19 @@ def market_from_panel(
     month-end price before the gap, with no further return. It is an assumption, stated
     by the caller, not a fact from the data. A panel that does not mark interrupted
     assets (the legacy build never does) is not checked.
+
+    With ``panel.signal_mask == "tradable"`` an asset can be given a weight at ``t`` and
+    have no return at ``t+1``, marked interrupted or not: a gap, a delisting, or the end
+    of coverage look the same at ``t``. The market is then built with ``explicit_gaps``.
+    The engine raises ``ExecutionPolicyError`` when such a position occurs and no rule was
+    given, and lists every one in ``BacktestRun.gap_events``. ``"assumed_return"`` with
+    ``gap_return`` is offered there as a second rule; on a panel with investable signals
+    it is refused, because the last-bar rule has no place to apply it.
     """
-    if gap_execution is not None and gap_execution not in GAP_EXECUTION:
-        raise ValueError(f"unknown gap_execution {gap_execution!r}; choose from {GAP_EXECUTION}")
+    check_gap_rule(gap_execution, gap_return)
+    explicit = panel.signal_mask == "tradable"
+    if gap_execution == "assumed_return" and not explicit:
+        raise ValueError("assumed_return needs a panel with signal_mask='tradable'")
     if panel.interrupted and gap_execution is None:
         raise ExecutionPolicyError(
             f"{len(panel.interrupted)} assets end at a gap in their listing, for example "
@@ -267,6 +389,16 @@ def market_from_panel(
     listed = returns.notna()
     ends = listed & ~listed.shift(-1, fill_value=True)
     last_bar = ends.apply(lambda col: col.index[col][-1] if col.any() else pd.NaT)
+    if explicit:
+        return Market(
+            open=open_,
+            close=close,
+            cost_rate=cost_rate,
+            borrow_rate=borrow_rate,
+            explicit_gaps=True,
+            gap_execution=gap_execution,
+            gap_return=gap_return,
+        )
     return Market(
         open=open_,
         close=close,
