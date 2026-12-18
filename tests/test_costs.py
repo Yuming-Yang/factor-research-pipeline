@@ -35,6 +35,7 @@ from factorpipe.synthetic import SyntheticConfig, make_panel
 
 FACTORS = ["planted_strong", "planted_weak"]
 LIQUIDATE = "liquidate_at_last_close"
+FEE_BPS = 20.0
 MAX_POSITION = 0.05
 #: Row of the decision date ``t``; the paired panels end at row ``T + 1``.
 T = 70
@@ -95,6 +96,7 @@ def test_break_even_takes_the_first_crossing_and_never_extrapolates():
         ([0.03, 0.02, 0.01], "no_crossing_in_grid"),
         ([math.nan, 0.02, 0.01], "undefined"),
         ([0.03, math.nan, -0.01], "undefined"),
+        ([0.03, math.inf, -0.01], "undefined"),
     ]:
         found = break_even([0, 10, 20], values)
         assert found.status == status
@@ -345,13 +347,70 @@ def test_table_units_and_identities(study):
 
 def test_posthoc_break_even_is_gross_return_over_turnover(full, tmp_path):
     # Fixed holdings lose fee * turnover: linear in the fee, so interpolation is exact.
-    wide = study_of(full, tmp_path / "wide.jsonl", fees_bps=(0.0, 400.0))
+    wide = study_of(full, tmp_path / "wide.jsonl", fees_bps=(0.0, 400.0, 2000.0))
     row = wide.table.loc[("posthoc", 0.0)]
     exact = row["gross_return_per_year"] / (12 * row["mean_traded_notional_per_month"]) / BPS
     found = wide.break_even.loc[("posthoc", "net_return_per_year")]
     assert found["status"] == "crossed"
     assert found["break_even_bps_per_dollar_traded"] == pytest.approx(exact, rel=1e-9)
     assert found["break_even_bps_per_unit_one_way_turnover"] == pytest.approx(2 * exact, rel=1e-9)
+    # At 2,000 bps the cost-aware book all but stops. Months with no fill stay in the
+    # window, at a zero return and zero turnover.
+    idle = wide.table.loc[("cost_aware", 2000.0)]
+    assert idle["months_traded"] < idle["months"] == len(wide.traded)
+    volume = wide.traded[("cost_aware", 2000.0)]
+    assert (volume == 0).any()
+    assert idle["mean_one_way_turnover_per_month"] == pytest.approx(
+        0.5 * volume.sum() / len(volume)
+    )
+
+
+def test_the_window_starts_with_the_entry_and_the_difference_is_b_minus_a(study):
+    base = study.runs[0.0]
+    first = min(base.targets)
+    months = study.net_returns.index
+    assert months[0] == base.run.nav.index[base.run.nav.index.get_loc(first) + 1]
+    entry = study.traded[("posthoc", 0.0)].iloc[0]
+    asked = base.targets[first].abs().sum()
+    assert decision_turnover(base)[first] == pytest.approx(asked)
+    # Charged on the whole entry, less orders withdrawn because the asset has no next row.
+    withdrawn = base.run.gap_events.query("decision_date == @first")["target_weight"].abs().sum()
+    assert entry == pytest.approx(asked - withdrawn, abs=1e-9) and entry > 1.0
+    for fee in FEE_GRID_BPS:
+        assert study.traded[("cost_aware", fee)].iloc[0] > 0
+        sharpe = study.table.xs(fee, level="fee_bps_per_dollar_traded")["net_sharpe_annualized"]
+        assert study.difference.loc[fee, "net_sharpe_difference_annualized"] == pytest.approx(
+            sharpe["cost_aware"] - sharpe["posthoc"], abs=1e-9
+        )
+    assert study.difference.loc[80.0, "net_sharpe_difference_annualized"] > 0
+    exposure = study.table.loc["cost_aware", "mean_gross_exposure"]
+    assert 0 < exposure[80.0] < exposure[0.0] <= 2.0 + 1e-6
+
+
+def test_the_optimizer_sees_the_engine_fee_and_the_drifted_weights(quiet, tmp_path, monkeypatch):
+    import factorpipe.portfolio as portfolio
+
+    seen = []
+
+    def recording(inputs, *args, **kwargs):
+        seen.append(inputs)
+        return robust_optimize(inputs, *args, **kwargs)
+
+    monkeypatch.setattr(portfolio, "robust_optimize", recording)
+    study = study_of(cut(quiet, 50), tmp_path / "seen.jsonl", fees_bps=(0.0, FEE_BPS))
+    strategy = study.runs[FEE_BPS]
+    aware = seen[len(seen) // 2 :]
+    assert len(aware) == len(strategy.targets) > 5
+    for inputs, t in zip(aware, strategy.targets, strict=True):
+        # Per dollar traded, the same number the engine multiplies by |notional|.
+        np.testing.assert_array_equal(np.asarray(inputs.costs.linear), FEE_BPS * BPS)
+        held = strategy.run.weights.loc[t]
+        held = held[held != 0.0]
+        start = np.asarray(inputs.w0)
+        np.testing.assert_array_equal(np.sort(start[start != 0.0]), np.sort(held.to_numpy()))
+    assert not np.asarray(aware[0].w0).any() and np.asarray(aware[1].w0).any()
+    for inputs in seen[: len(seen) // 2]:
+        assert not np.any(np.asarray(inputs.costs.linear))
 
 
 def test_booked_turnover_is_the_distance_from_drifted_weights_to_target(study):
@@ -383,11 +442,26 @@ def test_the_study_needs_tradable_signals_and_a_zero_based_grid(full, tmp_path):
         study_of(replace(full, signal_mask="investable"), tmp_path / "a.jsonl")
     with pytest.raises(ValueError, match="start at zero"):
         study_of(full, tmp_path / "b.jsonl", fees_bps=(5.0, 10.0))
+    with pytest.raises(ValueError, match="borrow_rate"):
+        study_of(full, tmp_path / "c.jsonl", borrow_rate=0.001)
 
 
 # --- a decision at t does not read t+1 --------------------------------------------------------
 
-FEE_BPS = 20.0
+
+def reordered(panel: Panel, row: int) -> Panel:
+    """The same panel with the values of ``row`` moved to other assets."""
+
+    def roll(frame: pd.DataFrame) -> pd.DataFrame:
+        out = frame.copy()
+        out.iloc[row] = np.roll(out.iloc[row].to_numpy(), 7)
+        return out
+
+    return replace(
+        panel,
+        returns=roll(panel.returns),
+        characteristics={k: roll(v) for k, v in panel.characteristics.items()},
+    )
 
 
 def aware_run(panel: Panel, path, **kwargs):
@@ -401,14 +475,16 @@ def aware_run(panel: Panel, path, **kwargs):
 
 @pytest.fixture(scope="module")
 def pair(quiet, tmp_path_factory):
-    """Panels equal through ``t``; B lacks the ``t+1`` rows of the two largest holdings."""
+    """Panels equal through ``t``. At ``t+1`` B lacks the rows of the two largest holdings
+    below the position cap, and every other return and characteristic is reordered."""
     a = cut(quiet, T + 2)
     folder = tmp_path_factory.mktemp("pair")
     whole = aware_run(a, folder / "a.jsonl", gap_execution=LIQUIDATE)
     at_t = whole.targets[a.dates[T]]
     stays = a.listed.iloc[T + 1]
-    held = at_t[stays[at_t.index]].abs().sort_values(ascending=False).index[:2].tolist()
-    b = without_rows(a, T + 1, held)
+    size = at_t[stays[at_t.index]].abs()
+    held = size[size < 0.8 * MAX_POSITION].sort_values(ascending=False).index[:2].tolist()
+    b = without_rows(reordered(a, T + 1), T + 1, held)
     return a, b, held, whole, aware_run(b, folder / "b.jsonl", gap_execution=LIQUIDATE)
 
 
@@ -419,13 +495,18 @@ def test_cost_aware_weights_at_t_do_not_depend_on_rows_at_t_plus_1(pair):
     through = a.dates[: T + 1]
     assert one.targets.keys() == two.targets.keys() and a.dates[T] in two.targets
     for t in through.intersection(pd.DatetimeIndex(list(one.targets))):
-        pd.testing.assert_series_equal(one.targets[t], two.targets[t])
-    assert (two.targets[a.dates[T]][held].abs() > 1e-3).all()
+        pd.testing.assert_series_equal(one.targets[t], two.targets[t], check_exact=True)
+    at_t = two.targets[a.dates[T]][held].abs()
+    assert (at_t > 1e-3).all() and (at_t < 0.8 * MAX_POSITION).all()
     # Pre-trade (drifted) weights, NAV, turnover and fees through t.
-    pd.testing.assert_frame_equal(one.run.weights.loc[through], two.run.weights.loc[through])
-    pd.testing.assert_series_equal(one.run.nav[through], two.run.nav[through])
-    pd.testing.assert_series_equal(one.run.turnover[through], two.run.turnover[through])
-    pd.testing.assert_series_equal(one.run.costs[through], two.run.costs[through])
+    pd.testing.assert_frame_equal(
+        one.run.weights.loc[through], two.run.weights.loc[through], check_exact=True
+    )
+    pd.testing.assert_series_equal(one.run.nav[through], two.run.nav[through], check_exact=True)
+    pd.testing.assert_series_equal(
+        one.run.turnover[through], two.run.turnover[through], check_exact=True
+    )
+    pd.testing.assert_series_equal(one.run.costs[through], two.run.costs[through], check_exact=True)
     pd.testing.assert_series_equal(
         decision_turnover(one)[: a.dates[T]], decision_turnover(two)[: a.dates[T]]
     )

@@ -7,7 +7,9 @@ nothing in the default (`mode="legacy"`) path, the published results or `results
     uv run python scripts/cost_study.py
 
 - **posthoc (A).** The optimizer runs once with no trading cost. The holdings are kept
-  and the fee is deducted afterwards: `net = gross - fee * traded notional`.
+  and the fee is deducted afterwards: `net = gross - fee * traded notional`. This is
+  first order in the fee: a book that paid it would have a lower NAV and slightly
+  different drifted weights. The size of that difference is not measured here.
 - **cost_aware (B).** The optimizer runs again at each fee with
   `fee * sum(|w - w_pretrade|)` in its objective, and the engine charges the same fee on
   what it trades.
@@ -46,6 +48,8 @@ months, from the first fill of the zero-cost run to the end of the panel.
 **Break-even** is the lowest fee at which net return (or net Sharpe) reaches zero, by
 linear interpolation between the two grid fees around it. Nothing is extrapolated; the
 status is `crossed`, `not_positive_at_zero_fee`, `no_crossing_in_grid` or `undefined`.
+A value of exactly zero counts as reached, so a cost-aware book that stops trading at a
+grid fee is reported as crossing there. For Sharpe the interpolation is approximate.
 
 **Intervals** are stationary-bootstrap 95% intervals (2,000 draws, seed 0). The
 difference B minus A resamples the same months for both series.
@@ -53,30 +57,35 @@ difference B minus A resamples the same months for both series.
 **Gaps.** `gap_execution` has no default. A held position with no return at `t+1` is
 closed under the named rule and counted in `gap_events`; without a rule the run raises
 `ExecutionPolicyError`. Under `liquidate_at_last_close` the closure pays no fee and adds
-no turnover.
+no turnover. The rule is the same in A and B but its effect is not: the book that holds
+more into gaps has more trading left uncharged. `gap_weight_closed` is the sum of the
+absolute weights closed; `gap_events` also counts records of negligible size.
 
 ## Output
 
 Seed 2026, 200 assets, 180 months, equal-weight combination of the two planted factors,
-`liquidate_at_last_close`; 155 months of returns, 88 gap closures in each run.
+`liquidate_at_last_close`; 155 months of returns.
 
-| fee, bps per dollar traded | fee, bps per unit one-way turnover | approach | gross %/yr | net %/yr | cost drag %/yr | one-way turnover %/mo, mean | one-way turnover %/mo, median | net Sharpe, annualized | 95% CI |
-| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 0 | 0 | posthoc | 9.03 | 9.03 | 0.00 | 38.47 | 38.87 | 1.41 | 0.95 to 1.89 |
-| 0 | 0 | cost_aware | 9.03 | 9.03 | 0.00 | 38.47 | 38.87 | 1.41 | 0.95 to 1.89 |
-| 5 | 10 | posthoc | 9.03 | 8.57 | 0.46 | 38.47 | 38.87 | 1.34 | 0.88 to 1.82 |
-| 5 | 10 | cost_aware | 8.94 | 8.61 | 0.33 | 27.25 | 26.92 | 1.32 | 0.86 to 1.80 |
-| 10 | 20 | posthoc | 9.03 | 8.11 | 0.92 | 38.47 | 38.87 | 1.27 | 0.81 to 1.75 |
-| 10 | 20 | cost_aware | 8.86 | 8.36 | 0.50 | 20.77 | 20.34 | 1.27 | 0.79 to 1.74 |
-| 20 | 40 | posthoc | 9.03 | 7.18 | 1.85 | 38.47 | 38.87 | 1.12 | 0.66 to 1.60 |
-| 20 | 40 | cost_aware | 9.21 | 8.56 | 0.65 | 13.53 | 13.01 | 1.35 | 0.85 to 1.83 |
-| 40 | 80 | posthoc | 9.03 | 5.34 | 3.69 | 38.47 | 38.87 | 0.83 | 0.36 to 1.30 |
-| 40 | 80 | cost_aware | 7.68 | 7.03 | 0.65 | 6.80 | 6.04 | 1.32 | 0.84 to 1.79 |
-| 80 | 160 | posthoc | 9.03 | 1.65 | 7.39 | 38.47 | 38.87 | 0.26 | -0.24 to 0.74 |
-| 80 | 160 | cost_aware | 4.89 | 4.45 | 0.44 | 2.29 | 1.65 | 1.31 | 0.78 to 1.84 |
+| fee, bps per dollar traded | fee, bps per unit one-way turnover | approach | gross %/yr | net %/yr | cost drag %/yr | one-way turnover %/mo, mean | one-way turnover %/mo, median | net Sharpe, annualized | 95% CI | gross exposure, mean | gap weight closed, sum |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| 0 | 0 | posthoc | 9.03 | 9.03 | 0.00 | 38.47 | 38.87 | 1.41 | 0.95 to 1.89 | 1.67 | 1.01 |
+| 0 | 0 | cost_aware | 9.03 | 9.03 | 0.00 | 38.47 | 38.87 | 1.41 | 0.95 to 1.89 | 1.67 | 1.01 |
+| 5 | 10 | posthoc | 9.03 | 8.57 | 0.46 | 38.47 | 38.87 | 1.34 | 0.88 to 1.82 | 1.67 | 1.01 |
+| 5 | 10 | cost_aware | 8.94 | 8.61 | 0.33 | 27.25 | 26.92 | 1.32 | 0.86 to 1.80 | 1.64 | 0.97 |
+| 10 | 20 | posthoc | 9.03 | 8.11 | 0.92 | 38.47 | 38.87 | 1.27 | 0.81 to 1.75 | 1.67 | 1.01 |
+| 10 | 20 | cost_aware | 8.86 | 8.36 | 0.50 | 20.77 | 20.34 | 1.27 | 0.79 to 1.74 | 1.62 | 0.97 |
+| 20 | 40 | posthoc | 9.03 | 7.18 | 1.85 | 38.47 | 38.87 | 1.12 | 0.66 to 1.60 | 1.67 | 1.01 |
+| 20 | 40 | cost_aware | 9.21 | 8.56 | 0.65 | 13.53 | 13.01 | 1.35 | 0.85 to 1.83 | 1.55 | 0.93 |
+| 40 | 80 | posthoc | 9.03 | 5.34 | 3.69 | 38.47 | 38.87 | 0.83 | 0.36 to 1.30 | 1.67 | 1.01 |
+| 40 | 80 | cost_aware | 7.68 | 7.03 | 0.65 | 6.80 | 6.04 | 1.32 | 0.84 to 1.79 | 1.28 | 0.75 |
+| 80 | 160 | posthoc | 9.03 | 1.65 | 7.39 | 38.47 | 38.87 | 0.26 | -0.24 to 0.74 | 1.67 | 1.01 |
+| 80 | 160 | cost_aware | 4.89 | 4.45 | 0.44 | 2.29 | 1.65 | 1.31 | 0.78 to 1.84 | 0.71 | 0.38 |
 
 Mean traded notional is twice the mean one-way turnover (76.93% of NAV a month at a
-zero fee).
+zero fee). Gross exposure is the mean of `sum(abs(w))` at the monthly close and gap
+weight closed is summed over the window, both in units of NAV. Returns are per unit of
+NAV: the cost-aware book at 80 bps earns its 4.45% on 0.71 of gross exposure, the
+post-hoc book its 1.65% on 1.67.
 
 | fee, bps per dollar traded | net Sharpe, cost_aware minus posthoc | paired 95% CI | share of draws not positive |
 | ---: | ---: | --- | ---: |
@@ -101,4 +110,6 @@ holdings net return is linear in the fee and reaches zero at 97.8 bps per dollar
   capacity limit.
 - Cost-aware gross return is not monotone in the fee (9.21% at 20 bps); the path of
   holdings changes with the fee and one sample is noisy.
-- Gap closures pay no fee under `liquidate_at_last_close`, in both approaches.
+- Gap closures pay no fee under `liquidate_at_last_close`: 1.01 of NAV in total for A
+  and 0.38 for B at 80 bps, against about 119 of NAV traded by A over the window.
+- `gap_execution="assumed_return"` was not run.

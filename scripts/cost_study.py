@@ -74,7 +74,8 @@ def summary(study: CostStudy) -> pd.DataFrame:
     out["net Sharpe (annualized)"] = table["net_sharpe_annualized"]
     out["95% CI low"] = table["net_sharpe_ci_low"]
     out["95% CI high"] = table["net_sharpe_ci_high"]
-    out["gap closures"] = table["gap_events"]
+    out["gross exposure, mean"] = table["mean_gross_exposure"]
+    out["gap weight closed, sum"] = table["gap_weight_closed"]
     return out.rename_axis(index=["approach", "fee bps per dollar traded"])
 
 

@@ -4,6 +4,8 @@ Two ways to charge a linear fee on the same signal, compared over a grid of fee 
 
 - ``posthoc`` (A): the optimizer is run once with no trading cost. Its holdings are kept
   fixed and the fee is deducted from the returns afterwards, ``net = gross - fee * traded``.
+  This is first order in the fee: a book that paid the fee would have a slightly lower
+  NAV, and so slightly different drifted weights and trades.
 - ``cost_aware`` (B): the optimizer is run again at each fee level with the L1 term
   ``fee * sum(|w - w_pretrade|)`` in its objective, and the engine charges the same fee
   on what it trades.
@@ -137,7 +139,10 @@ def break_even(fees_bps, values) -> BreakEven:
     last grid fee with a positive value and the next one, on the straight line through
     the two. That is exact when the value is linear in the fee (the net return of fixed
     holdings) and an approximation otherwise. No value is extrapolated: a series that is
-    not positive at a zero fee, or still positive at the highest fee, has no number.
+    not positive at a zero fee, or still positive at the highest fee, has no number, and
+    neither has one with a missing or infinite value at or before the crossing. A value of
+    exactly zero counts as reached: a book that stops trading at some grid fee, and earns
+    nothing, is reported as crossing at that fee.
     """
     fees = np.asarray(fees_bps, dtype=float)
     series = np.asarray(values, dtype=float)
@@ -145,12 +150,12 @@ def break_even(fees_bps, values) -> BreakEven:
         raise ValueError("fees and values must be two series of the same length")
     if fees[0] != 0.0 or (np.diff(fees) <= 0).any():
         raise ValueError("fees must start at zero and increase strictly")
-    if np.isnan(series[0]):
+    if not np.isfinite(series[0]):
         return BreakEven(math.nan, "undefined")
     if series[0] <= 0.0:
         return BreakEven(math.nan, "not_positive_at_zero_fee")
     for i in range(1, fees.size):
-        if np.isnan(series[i]):
+        if not np.isfinite(series[i]):
             return BreakEven(math.nan, "undefined")
         if series[i] <= 0.0:
             share = series[i - 1] / (series[i - 1] - series[i])
@@ -194,6 +199,8 @@ def cost_study(
     approaches; nothing is chosen from the results. ``gap_execution`` has no default: a
     position that meets a month with no return is closed under the rule the caller
     names, and ``ExecutionPolicyError`` is raised if the rule is ``None`` and one occurs.
+    ``params`` may not set ``cost_rate``, ``borrow_rate`` or ``portfolio``: the study sets
+    the fee itself and has no borrow fee, so that every cost in a run is a trading cost.
 
     Each engine run is a trial in ``ledger``: one per fee level. The post-hoc rows are
     arithmetic on the zero-fee run and add none.
@@ -209,13 +216,20 @@ def cost_study(
       ``0.5 * sum(|w_target - w_pretrade|)`` as filled, over every month in the window.
     - ``mean_traded_notional_per_month``: ``sum(|w_target - w_pretrade|)``, twice the
       one-way mean; this is what the fee per dollar traded multiplies.
+    - ``mean_gross_exposure``: mean of ``sum(|w|)`` at the monthly close. Returns are per
+      unit of NAV, so two rows with different exposure compare books of different size.
     - ``months``, ``months_traded``: length of the window, and months with a fill.
-    - ``gap_events``, ``gap_weight_closed``: positions closed under ``gap_execution``
-      and the sum of their absolute weights. Under ``liquidate_at_last_close`` they pay
-      no fee and add no turnover.
+    - ``gap_weight_closed``, ``gap_events``: sum of the absolute weights closed under
+      ``gap_execution`` over the window, and the number of records. A record is written
+      for any non-zero holding or order, however small, so the count says little; use
+      the weight. Under ``liquidate_at_last_close`` a closure pays no fee and adds no
+      turnover, so the more a book holds into gaps the more trading it is not charged.
     """
     if panel.signal_mask != "tradable":
         raise ValueError("the cost study runs on a panel with signal_mask='tradable'")
+    reserved = {"cost_rate", "borrow_rate", "portfolio"} & set(params)
+    if reserved:
+        raise ValueError(f"the cost study sets {sorted(reserved)} itself")
     fees = tuple(float(f) for f in fees_bps)
     if len(fees) < 2 or fees[0] != 0.0 or any(b <= a for a, b in zip(fees, fees[1:], strict=False)):
         raise ValueError("fees_bps must start at zero and increase strictly")
@@ -240,18 +254,19 @@ def cost_study(
     months = active.index
     base_gross, base_traded = base.returns[months], base.turnover[months]
 
-    net, traded, rows, gaps = {}, {}, [], {}
+    net, traded, rows = {}, {}, []
     for fee in fees:
         run = runs[fee].run
         series = {
             "posthoc": (base_gross, posthoc_net_returns(base_gross, base_traded, fee), base_traded),
             "cost_aware": (gross_returns(run)[months], run.returns[months], run.turnover[months]),
         }
-        gaps = {"posthoc": base.gap_events, "cost_aware": run.gap_events}
+        books = {"posthoc": base, "cost_aware": run}
         for approach in APPROACHES:
             gross, after, volume = series[approach]
             net[(approach, fee)], traded[(approach, fee)] = after, volume
-            events = gaps[approach]
+            events = books[approach].gap_events
+            exposure = books[approach].weights.loc[months].abs().sum(axis=1)
             events = events[pd.DatetimeIndex(events["gap_date"]).isin(months)]
             rows.append(
                 {
@@ -259,6 +274,7 @@ def cost_study(
                     "fee_bps_per_dollar_traded": fee,
                     "fee_bps_per_unit_one_way_turnover": fee_per_one_way_turnover(fee),
                     **_metrics(gross, after, volume, n_draws, seed),
+                    "mean_gross_exposure": float(exposure.mean()),
                     "gap_events": len(events),
                     "gap_weight_closed": float(events["held_weight"].abs().sum()),
                 }
