@@ -47,7 +47,7 @@ On U.S. equities, the one configuration chosen in sample had a net Sharpe ratio 
 
 ## Quick start
 
-Requires Python >=3.12 (tested on 3.12) and [uv](https://docs.astral.sh/uv/). The first `uv sync` needs network access: it fetches two git dependencies from GitHub, `robust-mvo` and `backtest-bias-suite`, at the commits pinned in `pyproject.toml`. After that, every command below except the WRDS download runs offline.
+Requires Python >=3.12 (tested on 3.12) and [uv](https://docs.astral.sh/uv/). The first `uv sync` needs network access: besides the packages from PyPI it fetches two git dependencies from GitHub, `robust-mvo` and `backtest-bias-suite`, at the commits pinned in `pyproject.toml`. After that, every command below except the WRDS download runs offline.
 
 ```bash
 git clone https://github.com/Yuming-Yang/factor-research-pipeline
@@ -67,11 +67,11 @@ The other synthetic scripts and the documents they reproduce, with approximate r
 | `uv run python scripts/risk_bias.py` | [Risk forecasts](#risk-forecasts) | about 3 seconds |
 | `uv run python scripts/combination_recovery.py` | Combination table in [DECISIONS.md](DECISIONS.md) | 10 to 20 seconds |
 | `uv run python scripts/window_audit.py` | [WINDOW_AUDIT.md](WINDOW_AUDIT.md): prefix invariance and sample windows | about 5 seconds |
-| `uv run python scripts/cost_study.py` | [COST_STUDY.md](COST_STUDY.md): fees deducted afterwards or seen by the optimizer | about 20 seconds |
-| `uv run python scripts/risk_stress_report.py` | [RISK_STRESS.md](RISK_STRESS.md): risk model stress tests (rewrites the file) | 30 to 40 seconds |
-| `uv run pytest` | The test suite | about 3 minutes |
+| `uv run python scripts/cost_study.py` | [COST_STUDY.md](COST_STUDY.md): fees deducted afterwards or seen by the optimizer | 15 to 20 seconds |
+| `uv run python scripts/risk_stress_report.py` | [RISK_STRESS.md](RISK_STRESS.md): risk model stress tests (rewrites the file) | 25 to 40 seconds |
+| `uv run pytest` | The test suite | 3 to 3.5 minutes |
 
-Each is a single offline command on synthetic inputs. `window_audit.py` also reads `results/in_sample.json` and the committed trial ledger; none of them reads security-level data or the holdout.
+Each is a single offline command on synthetic inputs. `window_audit.py` also reads `results/in_sample.json` and, with `git show`, the trial ledger as committed in `4d680c6`, so it needs a clone with history; none of them reads security-level data or the holdout.
 
 ## What it does
 
@@ -262,7 +262,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-448 tests, about 3 minutes on an 8-core Linux machine. The suite runs without network access and without paid services. `tests/test_causal_integration.py` runs the opt-in causal components together on synthetic panels: cost-aware optimization with the pairwise factor covariance, with the insolvency guard, and across a regime shift.
+448 tests, 3 to 3.5 minutes on an 8-core Linux machine. The suite runs without network access and without paid services. `tests/test_causal_integration.py` runs the opt-in causal components together on synthetic panels: cost-aware optimization with the pairwise factor covariance, with the insolvency guard, and across a regime shift.
 
 ## License
 
