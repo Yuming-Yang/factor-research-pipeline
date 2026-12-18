@@ -249,7 +249,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-218 tests. The suite runs without network access and without paid services, and takes 60 to 86 seconds on an 8-core Linux machine.
+218 tests. The suite runs without network access and without paid services, and takes about 55 to 86 seconds on an 8-core Linux machine.
 
 ## License
 
