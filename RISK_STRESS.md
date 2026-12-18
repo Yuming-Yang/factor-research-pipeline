@@ -70,11 +70,16 @@ An industry of 3 assets is present throughout, and one of 8 assets has no member
 | thin industry: largest absolute weight | 0.02 |
 | factors in the model: fewest | 10 |
 | factors in the model: most | 11 |
+| factor-covariance window: months asked for | 60 |
+| factor-covariance window: fewest months used | 24 |
+| factor-covariance window: decisions with fewer months than asked | 36 |
 | non-finite ex-ante variances | 0 |
 | smallest eigenvalue of the asset covariance | 0.00117959 |
 | smallest eigenvalue of the factor covariance | 2.19337e-05 |
 | largest solve degradation level | 0 |
 | positions with no return in the next month | 0 |
+
+The risk model estimates the factor covariance from months in which every factor in the model has a return. The late industry's factor has none before its entry, so from the first decision that offers it the window holds only the months since the entry, for every book, and grows back to full length month by month. The ex-ante figures of this scenario include that shorter window. The same panel is not rerun here with a full window for comparison.
 
 Prefix invariance: each row truncates the panel right after the cut-off bar, reruns, and compares every decision up to the cut-off with the full run. The differences are exact, not rounded.
 
@@ -103,3 +108,10 @@ The return of the shock month, split ex post with that month's cross-sectional r
 | equal_weight | -2.78% | -1.26 | -2.78% | 0.00% |
 
 No lookahead: over the 72 decisions before the shock month, the largest difference from a run on the same panel without the shock is 0 in weights and 0 in ex-ante variances.
+
+## Known behaviour of the risk model
+
+These come from the pipeline's risk model, which this stress test runs as it is.
+
+- A factor that enters late shortens the factor-covariance window for every book, as measured in (c).
+- The trailing beta is undefined for the first 11 months, so the beta factor's return in those months is zero, not missing, and those months count in the window of the earliest decisions. This lowers the beta factor's estimated volatility there. Its effect on the tables above was not measured.

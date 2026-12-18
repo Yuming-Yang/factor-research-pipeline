@@ -757,6 +757,8 @@ def thin_and_late(config: StressConfig = THIN_LATE) -> tuple[pd.DataFrame, pd.Da
     first_offered = int(bars[offered.to_numpy()].min()) if offered.any() else -1
     listed_not_offered = panel.listed.loc[weights.index, late].all(axis=1) & ~offered
     variances = pd.concat([book[BOOK_COLUMNS[:3]] for book in run.books.values()])
+    window = MvoPortfolio.risk_window
+    rows = np.array([len(factor_window(run.history, b, run.models[b][0], window)) for b in bars])
     facts = {
         "decision dates": len(weights),
         "late industry: first month listed (bar)": entry,
@@ -769,6 +771,11 @@ def thin_and_late(config: StressConfig = THIN_LATE) -> tuple[pd.DataFrame, pd.Da
         "thin industry: largest absolute weight": float(weights[thin].abs().max().max()),
         "factors in the model: fewest": int(run.health["n_factors"].min()),
         "factors in the model: most": int(run.health["n_factors"].max()),
+        "factor-covariance window: months asked for": window,
+        "factor-covariance window: fewest months used": int(rows.min()),
+        "factor-covariance window: decisions with fewer months than asked": int(
+            (rows < np.minimum(window, bars)).sum()
+        ),
         "non-finite ex-ante variances": int((~np.isfinite(variances.to_numpy())).sum()),
         "smallest eigenvalue of the asset covariance": float(
             run.health["asset_min_eigenvalue"].min()
@@ -1034,6 +1041,13 @@ def render_report(tables: Mapping[str, Any]) -> str:
         "",
         _markdown(facts, {"value": ".6g"}),
         "",
+        "The risk model estimates the factor covariance from months in which every"
+        " factor in the model has a return. The late industry's factor has none before"
+        " its entry, so from the first decision that offers it the window holds only"
+        " the months since the entry, for every book, and grows back to full length"
+        " month by month. The ex-ante figures of this scenario include that shorter"
+        " window. The same panel is not rerun here with a full window for comparison.",
+        "",
         "Prefix invariance: each row truncates the panel right after the cut-off bar,"
         " reruns, and compares every decision up to the cut-off with the full run. The"
         " differences are exact, not rounded.",
@@ -1084,6 +1098,17 @@ def render_report(tables: Mapping[str, Any]) -> str:
         " largest difference from a run on the same panel without the shock is"
         f" {_cell(sp['weights'], 'g')} in weights and {_cell(sp['variance'], 'g')} in"
         " ex-ante variances.",
+        "",
+        "## Known behaviour of the risk model",
+        "",
+        "These come from the pipeline's risk model, which this stress test runs as it is.",
+        "",
+        "- A factor that enters late shortens the factor-covariance window for every"
+        " book, as measured in (c).",
+        "- The trailing beta is undefined for the first 11 months, so the beta factor's"
+        " return in those months is zero, not missing, and those months count in the"
+        " window of the earliest decisions. This lowers the beta factor's estimated"
+        " volatility there. Its effect on the tables above was not measured.",
         "",
     ]
     return "\n".join(parts)

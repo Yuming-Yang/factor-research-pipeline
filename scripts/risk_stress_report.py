@@ -23,7 +23,7 @@ def main() -> None:
     args = parser.parse_args()
     text = render_report(scenario_tables())
     if args.print:
-        print(text)
+        print(text, end="")
     else:
         REPORT.write_text(text)
         print(f"wrote {REPORT}")
