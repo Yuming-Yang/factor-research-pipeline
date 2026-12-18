@@ -477,8 +477,9 @@ def build_panel(
 
     ``mode`` is passed to ``crsp_panel``. The default, ``"legacy"``, is the build behind
     the published results and is not prefix invariant; ``"causal"`` gives a panel with
-    as-of industry labels and first-spell listings, whose ``interrupted`` securities need
-    an explicit execution rule before a backtest will run.
+    as-of industry labels, first-spell listings and ``signal_mask="tradable"``, so
+    scores, exposures and weights at ``t`` read rows up to ``t``. A backtest on it needs
+    an explicit execution rule for positions that meet a month with no return.
 
     ``start`` drops earlier months after the factors are computed, so the first months of
     the panel already have a year of return history behind them.
@@ -542,6 +543,7 @@ def build_panel(
         industry_asof=crsp.industry_asof.loc[returns.index, returns.columns],
         industry_universe=INDUSTRY_UNIVERSE,
         interrupted=tuple(a for a in crsp.interrupted if a in returns.columns),
+        signal_mask="tradable",
     )
 
 
@@ -553,12 +555,12 @@ def restrict_to_universe(panel: Panel) -> Panel:
     Which securities are dropped is decided from the whole sample, and the trailing beta
     is measured against the equal-weighted return of every column, so dropping columns
     changes betas, risk exposures and weights at earlier dates. A panel with as-of
-    industry labels is therefore refused here.
+    industry labels or ``signal_mask="tradable"`` is therefore refused here.
     """
-    if panel.industry_asof is not None:
+    if panel.industry_asof is not None or panel.signal_mask == "tradable":
         raise PanelError(
             "restrict_to_universe picks securities from the whole sample; "
-            "it is not available for a panel with as-of industry labels"
+            "it is not available for a panel with as-of industry labels or tradable signals"
         )
     if panel.universe is None:
         return panel

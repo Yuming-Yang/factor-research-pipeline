@@ -29,8 +29,13 @@ class ExecutionPolicyError(ValueError):
 
 #: Risk-model bucket for an asset with no industry label on file at a date.
 UNCLASSIFIED = "unclassified"
-#: The one rule offered for a position held when a listing is interrupted.
-GAP_EXECUTION = ("liquidate_at_last_close",)
+#: Rules for a position that meets a month with no return. ``liquidate_at_last_close``
+#: closes it at the last month-end price, a 0% return over the missing month.
+#: ``assumed_return`` applies a return supplied by the caller. Neither is an observed
+#: market return.
+GAP_EXECUTION = ("liquidate_at_last_close", "assumed_return")
+#: Masks a panel can form its decision-time cross-sections on.
+SIGNAL_MASKS = ("investable", "tradable")
 
 
 @dataclass(frozen=True)
@@ -65,8 +70,16 @@ class Panel:
     #: row. What happened to a position over the gap is not in the data; see
     #: ``factorpipe.backtest.market_from_panel``.
     interrupted: tuple = ()
+    #: Which mask scores, risk exposures and weights at ``t`` are formed on.
+    #: ``"investable"`` (default) is the published behaviour and reads row ``t+1``.
+    #: ``"tradable"`` reads rows up to ``t`` only: whether an asset has a return at
+    #: ``t+1`` then decides nothing at ``t``, and ``t+1`` returns are used only as labels
+    #: and to account for the period after the decision.
+    signal_mask: str = "investable"
 
     def __post_init__(self) -> None:
+        if self.signal_mask not in SIGNAL_MASKS:
+            raise PanelError(f"signal_mask must be one of {SIGNAL_MASKS}")
         if self.industry_asof is not None:
             if self.industry_universe is None:
                 raise PanelError("industry_asof needs industry_universe declared with it")
@@ -155,6 +168,11 @@ class Panel:
             investable = investable & self.universe.astype(bool)
         return investable
 
+    @property
+    def eligible(self) -> pd.DataFrame:
+        """The mask decision-time cross-sections are formed on, chosen by ``signal_mask``."""
+        return self.tradable if self.signal_mask == "tradable" else self.investable
+
     def with_characteristic(self, name: str, values: pd.DataFrame) -> Panel:
         """A new panel with one characteristic added or replaced."""
         return replace(self, characteristics={**self.characteristics, name: values})
@@ -170,11 +188,19 @@ class Panel:
         An asset marked ``interrupted`` ends at a gap in its source rows, not at a
         delisting, so nothing is known about its value afterwards: a window that runs
         past its last listed month is missing, not filled with zero.
+
+        With ``signal_mask="tradable"`` that holds for every asset. Whether a listing
+        ended in a delisting or in a gap is only settled by rows after the window, so a
+        label that depended on it could change after the date it is first used. A
+        window with a missing month is missing, and a label formed at ``t`` reads rows
+        ``t+1 .. t+horizon`` and nothing later.
         """
         if horizon < 1:
             raise ValueError("horizon must be at least 1")
         growth = (1.0 + self.returns).where(self.listed, 1.0)
-        if self.interrupted:
+        if self.signal_mask == "tradable":
+            growth = 1.0 + self.returns
+        elif self.interrupted:
             growth[list(self.interrupted)] = 1.0 + self.returns[list(self.interrupted)]
         total = pd.DataFrame(1.0, index=self.dates, columns=self.assets)
         for step in range(1, horizon + 1):

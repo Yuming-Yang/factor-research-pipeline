@@ -1,7 +1,7 @@
 """Single-factor evaluation: information coefficient, decay, quantile returns, turnover.
 
 All functions pair a characteristic at ``t`` with returns from ``t+1`` on, through
-``Panel.forward_returns``. Only assets that are investable at ``t`` take part.
+``Panel.forward_returns``. Only assets in ``Panel.eligible`` at ``t`` take part.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def decay_curve(
     that are still listed ``lag`` months later, so unlike ``information_coefficient`` it
     conditions on survival. Use it as a diagnostic, not as a performance number.
     """
-    factor = panel.characteristics[name].where(panel.investable)
+    factor = panel.characteristics[name].where(panel.eligible)
     means = {}
     for lag in range(1, max_lag + 1):
         ahead = panel.returns.shift(-lag)
@@ -62,12 +62,12 @@ def decay_curve(
 def quantile_assignments(
     panel: Panel, name: str, n_quantiles: int = 5, min_assets: int = MIN_ASSETS
 ) -> pd.DataFrame:
-    """Quantile (1 = lowest factor value) of each investable asset on each date.
+    """Quantile (1 = lowest factor value) of each eligible asset on each date.
 
     Assets are ranked within the date and split into groups of equal size. Ties are
     broken by column order so that group sizes stay equal.
     """
-    factor = panel.characteristics[name].where(panel.investable)
+    factor = panel.characteristics[name].where(panel.eligible)
     count = factor.notna().sum(axis=1)
     rank = factor.rank(axis=1, method="first")
     quantile = np.ceil(rank.mul(n_quantiles).div(count, axis=0))

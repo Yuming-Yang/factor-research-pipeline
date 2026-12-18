@@ -110,7 +110,7 @@ def test_a_new_industry_is_not_held_before_its_factor_has_history(builds):
     assert listed.idxmax() == pd.Timestamp("2003-05-31")
     assert (exposure(long, "agriculture")[listed].iloc[:-1] == 1.0).all()
     assert (long.weights[SPECIAL].fillna(0.0) == 0.0).all()
-    assert long.weights.index[-1] == long.panel.dates[-2]  # the others keep trading
+    assert long.weights.index[-1] == long.panel.dates[-1]  # the others are still scored
 
 
 def test_first_spell_reports_what_it_drops_and_fills_nothing():
@@ -355,11 +355,12 @@ def test_as_of_panel_refuses_the_pruning_and_agrees_without_it(synthetic, tmp_pa
 # --- what is not prefix-invariant ----------------------------------------------------------
 
 
-def test_scores_still_read_the_next_month(synthetic):
-    """Scores are formed on ``investable``, so they are not prefix-invariant on the last row.
+def test_scores_on_investable_read_the_next_month(synthetic):
+    """On the default ``signal_mask`` scores are not prefix-invariant on the last row.
 
-    This pins the limit that the as-of build does not remove: an asset with no row at
-    ``t+1`` is left out of the cross-section at ``t``, which moves the other assets' scores.
+    An asset with no row at ``t+1`` is left out of the cross-section at ``t``, which moves
+    the other assets' scores. ``signal_mask="tradable"`` removes this; see
+    ``test_causal_decisions.py``.
     """
     from factorpipe.combine import standardize
 

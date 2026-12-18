@@ -99,19 +99,19 @@ def combine(
         weights = _linear_weights(panel, names, z, method, horizon, embargo, settings)
         scores = np.einsum("tk,tkn->tn", weights.to_numpy(), z)
     frame = pd.DataFrame(scores, index=panel.dates, columns=panel.assets)
-    frame = frame.where(panel.investable)
+    frame = frame.where(panel.eligible)
     return Combination(method, recorded, frame, weights, trial_id)
 
 
 def standardize(panel: Panel, names: Sequence[str], clip: float = 3.0) -> np.ndarray:
     """Cross-sectional z-scores, shape (dates, factors, assets).
 
-    Each factor is centred and scaled across the assets that are investable on that
-    date, then clipped at ``clip`` standard deviations. An investable asset with a
-    missing factor value gets zero, the cross-sectional mean. Assets that are not
-    investable are missing.
+    Each factor is centred and scaled across the assets that are eligible on that date
+    (``Panel.eligible``: investable by default, tradable if the panel says so), then
+    clipped at ``clip`` standard deviations. An eligible asset with a missing factor
+    value gets zero, the cross-sectional mean. Assets that are not eligible are missing.
     """
-    investable = panel.investable.to_numpy()
+    investable = panel.eligible.to_numpy()
     out = np.full((len(panel.dates), len(names), len(panel.assets)), np.nan)
     for k, name in enumerate(names):
         x = np.where(investable, panel.characteristics[name].to_numpy(dtype=float), np.nan)
