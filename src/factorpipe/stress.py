@@ -584,7 +584,8 @@ def first_difference(one: StressRun, two: StressRun, through: pd.Timestamp) -> d
     """Largest absolute difference between two runs on decision dates up to ``through``.
 
     Compares every book's weights and ex-ante variances. ``dates`` is the number of
-    decision dates compared; a date or an asset that only one run has counts as ``inf``.
+    decision dates compared; a date or an asset that only one run has counts as ``inf``,
+    and so does a variance that is missing or not finite in either run.
     """
     out = {"dates": 0.0, "weights": 0.0, "variance": 0.0}
     for name in one.books:
@@ -598,7 +599,12 @@ def first_difference(one: StressRun, two: StressRun, through: pd.Timestamp) -> d
         out["dates"] = float(len(a))
         gap = (a.fillna(0.0) - b.fillna(0.0)).abs().to_numpy()
         out["weights"] = max(out["weights"], float(gap.max()) if gap.size else 0.0)
+        if not x.index.equals(y.index) or not x.index.equals(a.index):
+            out["variance"] = np.inf
+            continue
         gap = (x[columns] - y[columns]).abs().to_numpy()
+        # A variance that is not finite in either run is a difference, not a zero.
+        gap = np.where(np.isfinite(gap), gap, np.inf)
         out["variance"] = max(out["variance"], float(gap.max()) if gap.size else 0.0)
     return out
 

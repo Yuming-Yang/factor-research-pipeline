@@ -12,6 +12,7 @@ from robust_mvo.covariance import sample_covariance
 from robust_mvo.risk_model import FactorRiskModel
 
 from factorpipe.panel import ExecutionPolicyError
+from factorpipe.portfolio import MvoPortfolio
 from factorpipe.stress import (
     COVARIANCES,
     GAP_EXECUTION,
@@ -336,6 +337,94 @@ def test_first_difference_sees_a_change(runs):
     assert first_difference(moved, full, t)["weights"] > 0.0
     books = {k: v.assign(total_var=v["total_var"] * (1 + 1e-9)) for k, v in full.books.items()}
     assert first_difference(replace(full, books=books), full, t)["variance"] > 0.0
+
+
+def test_first_difference_checks_every_book(runs):
+    full = runs["calm"]
+    t = full.panel.dates[50]
+    assert len(full.books) > 1
+    for name in full.books:
+        weights = {**full.weights, name: full.weights[name] + 1e-12}
+        assert first_difference(replace(full, weights=weights), full, t)["weights"] > 0.0
+        book = full.books[name]
+        books = {**full.books, name: book.assign(factor_var=book["factor_var"] * (1 + 1e-9))}
+        assert first_difference(replace(full, books=books), full, t)["variance"] > 0.0
+
+
+@pytest.mark.parametrize("column", ["total_var", "factor_var", "specific_var"])
+def test_first_difference_counts_a_missing_variance_as_a_difference(runs, column):
+    full = runs["calm"]
+    t = full.panel.dates[50]
+    for name, book in full.books.items():
+        row = book.index[3]
+        for bad in (np.nan, np.inf):
+            broken = book.copy()
+            broken.loc[row, column] = bad
+            for one, two in (
+                (replace(full, books={**full.books, name: broken}), full),
+                (full, replace(full, books={**full.books, name: broken})),
+            ):
+                assert first_difference(one, two, t)["variance"] == np.inf
+        both = replace(full, books={**full.books, name: broken})
+        assert first_difference(both, both, t)["variance"] == np.inf
+
+
+def test_first_difference_counts_misaligned_book_rows_as_a_difference(runs):
+    full = runs["calm"]
+    t = full.panel.dates[50]
+    for name, book in full.books.items():
+        dropped = book.drop(book.index[3])
+        doubled = pd.concat([book.iloc[:4], book.iloc[3:]])
+        for broken in (dropped, doubled):
+            other = replace(full, books={**full.books, name: broken})
+            assert first_difference(other, full, t)["variance"] == np.inf
+            assert first_difference(full, other, t)["variance"] == np.inf
+            assert first_difference(other, other, t)["variance"] == np.inf
+
+
+def test_industry_tilt_uses_the_labels_of_its_own_date(runs):
+    panel = runs["calm"].panel
+    labels = panel.industry_asof
+    label, other = "I00", "I01"
+    assets = panel.assets
+    bar = 50
+    # Relabel every later month: the members of the two industries swap.
+    later = labels.copy()
+    swapped = later.iloc[bar + 1 :].replace({label: other, other: label})
+    later.iloc[bar + 1 :] = swapped
+    assert not later.iloc[-1].equals(labels.iloc[-1])
+    changed = replace(panel, industry_asof=later)
+    inside = (labels.iloc[bar][assets] == label).to_numpy()
+    by_hand = np.where(inside, 1.0 / inside.sum(), -1.0 / (~inside).sum())
+    for source in (panel, changed):
+        np.testing.assert_array_equal(industry_tilt(source, label)(bar, assets), by_hand)
+    after = industry_tilt(changed, label)(bar + 1, assets)
+    assert not np.array_equal(after, industry_tilt(panel, label)(bar + 1, assets))
+
+
+@pytest.mark.parametrize("name", list(REGIMES))
+def test_each_row_uses_the_model_of_its_own_date(runs, name):
+    result = runs[name]
+    history, dates = result.history, result.panel.dates
+    stale = 0
+    for bar, (use, model) in sorted(result.models.items()):
+        own = history.model_at(bar, use, MvoPortfolio.risk_window, MvoPortfolio.vol_window)
+        np.testing.assert_array_equal(model.factor_cov, own.factor_cov)
+        np.testing.assert_array_equal(model.exposures, own.exposures)
+        np.testing.assert_array_equal(model.idio_var, own.idio_var)
+        assets = result.panel.assets[use]
+        for book, weights in result.weights.items():
+            w = weights.loc[dates[bar], assets].to_numpy(dtype=float)
+            row = result.books[book].loc[dates[bar]]
+            assert row["total_var"] == pytest.approx(w @ own.covariance() @ w, rel=1e-12)
+            before = history.model_at(
+                bar - 1, use, MvoPortfolio.risk_window, MvoPortfolio.vol_window
+            )
+            if before is not None and before.exposures.shape == own.exposures.shape:
+                previous = w @ before.covariance() @ w
+                stale += abs(previous - row["total_var"]) > 1e-9 * row["total_var"]
+    # The model one month earlier gives a different variance, so the check can fail.
+    assert stale > len(result.models)
 
 
 # --- explicit gap rule and missing returns -------------------------------------------
