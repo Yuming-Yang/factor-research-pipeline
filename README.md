@@ -59,7 +59,7 @@ uv run python scripts/run_synthetic.py
 
 The first script prints the table above. The second runs the whole pipeline on one synthetic panel and prints the tables in the Results section. Each takes about 25 seconds on an Apple M5 laptop; on an 8-core Linux machine the first took 55 to 60 seconds and the second 40 to 45. Run times vary with hardware. Neither needs any data or credentials.
 
-Three more scripts run offline on synthetic data: `scripts/false_positive_rates.py` and `scripts/risk_bias.py`, described under [Results](#results), and `scripts/combination_recovery.py`, which prints the combination table in [DECISIONS.md](DECISIONS.md) and takes 13 to 16 seconds on an 8-core Linux machine.
+Three more scripts run offline on synthetic data: `scripts/false_positive_rates.py` and `scripts/risk_bias.py`, described under [Results](#results), and `scripts/combination_recovery.py`, which prints the combination table in [DECISIONS.md](DECISIONS.md) and takes 13 to 21 seconds on an 8-core Linux machine.
 
 ## What it does
 
