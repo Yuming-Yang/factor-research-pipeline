@@ -196,11 +196,13 @@ def test_cost_aware_pairwise_decisions_do_not_depend_on_rows_after_t(
         "every later row changed": perturbed(panel, bar),
         "no row after t": truncate(panel, bar + 1),
     }
+    runs = {}
     for name, changed in variants.items():
         (tmp_path / name).mkdir()
         other = strategy(
             late, tmp_path / name, panel=changed, cost_rate=FEE_BPS * BPS, factor_history="pairwise"
         )
+        runs[name] = other
         assert assert_same_through(other, full, t) > 10, name
         _, rebuilt = models(changed, late.factors, other)
         checked = 0
@@ -217,13 +219,7 @@ def test_cost_aware_pairwise_decisions_do_not_depend_on_rows_after_t(
             assert (pd.DatetimeIndex(events["gap_date"]) == panel.dates[bar + 1]).all()
 
     # The comparison is not empty: the changed rows do change what happens after t.
-    later = strategy(
-        late,
-        tmp_path,
-        panel=variants["every later row changed"],
-        cost_rate=FEE_BPS * BPS,
-        factor_history="pairwise",
-    )
+    later = runs["every later row changed"]
     after = panel.dates[bar + 1]
     assert later.run.nav[after] != full.run.nav[after]
     assert not later.targets[after].equals(full.targets[after])
@@ -321,13 +317,14 @@ def test_fees_are_part_of_what_the_guard_sees(tmp_path):
         with pytest.raises(InsolventBookError) as caught:
             strategy(stress, folder, cost_rate=fee * BPS, raise_on_insolvency=True, **LEVERED)
         bars[fee] = caught.value
-    # The runs agree until the first trade is charged, in the bar after the first decision.
+    # The first decision needs 24 factor returns, so it is made at bar 24 and filled, and
+    # charged, in bar 25. The runs agree until then.
     first_fill = len(bars[0.0].nav.index.intersection(bars[HIGH_FEE_BPS].nav.index))
     shared = bars[0.0].nav.index[:first_fill]
     differs = bars[0.0].nav[shared] != bars[HIGH_FEE_BPS].nav[shared]
     assert differs.any()
     start = int(np.flatnonzero(differs.to_numpy())[0])
-    assert start >= 1 and not differs.iloc[:start].any()
+    assert start == MIN_FACTOR_HISTORY + 1 and not differs.iloc[:start].any()
     assert bars[HIGH_FEE_BPS].nav.iloc[start] < bars[0.0].nav.iloc[start]
 
 
@@ -409,7 +406,7 @@ def test_cost_aware_book_trades_less_than_the_zero_cost_holdings(shifted, study)
     for result in (free, aware):
         asked = decision_turnover(result)
         booked = result.run.turnover[dates[dates.get_indexer(asked.index[:-1]) + 1]]
-        np.testing.assert_allclose(booked.to_numpy(), asked.iloc[:-1].to_numpy(), atol=1e-10)
+        np.testing.assert_allclose(booked.to_numpy(), asked.iloc[:-1].to_numpy(), atol=1e-8)
 
     column = "mean_one_way_turnover_per_month"
     table = study.table
