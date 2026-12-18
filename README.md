@@ -20,7 +20,7 @@ flowchart LR
 - [`robust-mvo`](https://github.com/Yuming-Yang/robust-mvo) — runtime dependency imported by `factorpipe` (`combine`, `risk`, `portfolio`) for Ledoit–Wolf covariance shrinkage, the factor risk model, and mean-variance optimization with a degradation chain.
 - [`backtest-bias-suite`](https://github.com/Yuming-Yang/backtest-bias-suite) (`btbias`) — dev/test dependency imported only under `tests/` to verify the pipeline's backtest engine against all eight bias traps (T1–T8). `robust-mvo` and `backtest-bias-suite` are standalone packages with no code dependency on each other.
 
-End-to-end run on synthetic data from a clean environment (requires Python 3.12 and [uv](https://docs.astral.sh/uv/); no WRDS credentials needed):
+End-to-end run on synthetic data from a clean environment (requires Python >=3.12, tested on 3.12, and [uv](https://docs.astral.sh/uv/); no WRDS credentials needed):
 
 ```bash
 git clone https://github.com/Yuming-Yang/factor-research-pipeline && cd factor-research-pipeline && uv sync && uv run pytest tests/test_engine_bias.py && uv run python scripts/run_synthetic.py
@@ -47,7 +47,7 @@ On U.S. equities, the one configuration chosen in sample had a net Sharpe ratio 
 
 ## Quick start
 
-Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
+Requires Python >=3.12 (tested on 3.12) and [uv](https://docs.astral.sh/uv/). The first `uv sync` needs network access: it fetches two git dependencies from GitHub, `robust-mvo` and `backtest-bias-suite`, at the commits pinned in `pyproject.toml`. After that, every command below except the WRDS download runs offline.
 
 ```bash
 git clone https://github.com/Yuming-Yang/factor-research-pipeline
@@ -58,6 +58,20 @@ uv run python scripts/run_synthetic.py
 ```
 
 The first script prints the table above. The second runs the whole pipeline on one synthetic panel and prints the tables in the Results section. Each takes about 25 seconds on an Apple M5 laptop; on an 8-core Linux machine the first took 55 to 60 seconds and the second 40 to 45. Run times vary with hardware. Neither needs any data or credentials.
+
+The other synthetic scripts and the documents they reproduce, with approximate run times on the same 8-core Linux machine:
+
+| Command | Reproduces | Run time |
+| --- | --- | --- |
+| `uv run python scripts/false_positive_rates.py` | [False positives after adjustment](#false-positives-after-adjustment) | 70 to 95 seconds |
+| `uv run python scripts/risk_bias.py` | [Risk forecasts](#risk-forecasts) | about 3 seconds |
+| `uv run python scripts/combination_recovery.py` | Combination table in [DECISIONS.md](DECISIONS.md) | 10 to 20 seconds |
+| `uv run python scripts/window_audit.py` | [WINDOW_AUDIT.md](WINDOW_AUDIT.md): prefix invariance and sample windows | about 5 seconds |
+| `uv run python scripts/cost_study.py` | [COST_STUDY.md](COST_STUDY.md): fees deducted afterwards or seen by the optimizer | about 20 seconds |
+| `uv run python scripts/risk_stress_report.py` | [RISK_STRESS.md](RISK_STRESS.md): risk model stress tests (rewrites the file) | 30 to 40 seconds |
+| `uv run pytest` | The test suite | about 3 minutes |
+
+Each is a single offline command on synthetic inputs. `window_audit.py` also reads `results/in_sample.json` and the committed trial ledger; none of them reads security-level data or the holdout.
 
 ## What it does
 
@@ -248,7 +262,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-232 tests. The suite runs without network access and without paid services.
+448 tests, about 3 minutes on an 8-core Linux machine. The suite runs without network access and without paid services. `tests/test_causal_integration.py` runs the opt-in causal components together on synthetic panels: cost-aware optimization with the pairwise factor covariance, with the insolvency guard, and across a regime shift.
 
 ## License
 
