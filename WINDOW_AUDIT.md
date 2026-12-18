@@ -38,7 +38,49 @@ Whether, and how much, either rule affected the published real-data results is *
 | Longest spell (pipeline) | 12 | 0 | 16 | 28 |
 | First spell | 12 | 12 | 12 | 28 |
 
-Neither rule fills the gap: no return and no delisting return is invented for a missing month. Keeping both spells would need a return over the gap, which the data does not give. Both functions are references for comparison and are not wired into the pipeline.
+Neither rule fills the gap: no return and no delisting return is invented for a missing month. Keeping both spells would need a return over the gap, which the data does not give. The default build does not use them; the opt-in build below does.
+
+## Opt-in causal build
+
+`crsp_panel(crsp, mode="causal")` and `build_panel(raw, mode="causal")` use both references. The default is `mode="legacy"`, which is unchanged, so published results are not affected; `scripts/run_real.py` still runs the legacy build.
+
+| | Legacy (default) | Causal (opt-in) |
+| --- | --- | --- |
+| Industry | Last SIC code, one label per security | `Panel.industry_asof`: the latest code dated on or before each month |
+| No code yet | `other`, replaced once a code appears | `unclassified` until a code appears, then that code from that month on |
+| Risk industry columns | Labels present in the sample | Fixed list `INDUSTRY_UNIVERSE` plus `unclassified`, in a fixed order |
+| Interrupted listing | Longest spell | First spell; `CrspPanel.lost_coverage` lists each dropped security-month range |
+| End of a kept spell at a gap | Treated as a delisting at zero return | `Panel.interrupted`; `market_from_panel` raises `ExecutionPolicyError` unless `gap_execution` is given |
+| `restrict_to_universe` | Allowed | Raises `PanelError` |
+
+Behaviour that follows from the table:
+
+- **Exposures and weights use the label of each date.** `build_risk_history` reads `industry_asof` row by row. An industry column that has no member on a date is left out of that date's regression and has no factor return. A security whose column has fewer factor returns than the covariance window needs is not offered to the optimizer (`RiskHistory.covered`), so a new industry is not held until its factor has history.
+- **No return is invented over a gap.** Months after the first gap stay missing. `forward_returns(h)` is missing, not cash-filled, when the window runs past the last month of an interrupted security.
+- **Execution over a gap fails closed.** The only rule offered is `gap_execution="liquidate_at_last_close"`: the position is cashed at the last month-end price before the gap with no further return. This is an assumption chosen by the caller and recorded in the trial settings, not a value recovered from the data. `backtest_strategy` raises before the trial is recorded.
+- **`Panel.tradable` and `Panel.investable` are separate.** `tradable[t]` reads rows up to `t` (listed, and in the universe). `investable[t]` also needs a return at `t+1`: it says a label exists, which is not known at `t`.
+- **Pruning is refused.** `restrict_to_universe` drops securities that are never in the universe over the whole sample. Trailing beta is measured against the equal-weighted return of every column, so a security that enters later changes earlier betas, exposures and weights. A regression test pins this on the legacy build; the causal panel raises instead.
+
+`tests/test_causal.py` builds each scenario twice (cut at 2002-12, and in full) through panel, risk model, optimizer and backtest, and requires zero differing cells on shared dates in all five layers:
+
+| Scenario | Legacy | Causal |
+| --- | --- | --- |
+| Stable control | none | none |
+| SIC code changes after the cutoff | differs | none |
+| Longer spell after a gap | differs | none |
+| New security in a new industry after the cutoff | extra industry column on every earlier date | none |
+| No SIC code until after the cutoff | relabelled, `other` column disappears | none |
+| Existing synthetic pipeline, constant as-of labels | n/a | exposures identical; weights within 1e-8 |
+
+### What the causal build does not guarantee
+
+- **Scores, exposures and weights are still formed on `investable`.** A security with no row at `t+1` is left out of the cross-section at `t`, which changes the other securities' scores at `t`; the last row of any sample has no scores. When the missing row is a delisting inside `t+1` with a recorded return this is harmless; when it is a data gap or a first-spell cut it is look-ahead. A test pins this. Prefix comparisons therefore exclude the last shared row for every layer except `listed`. Moving signals to `tradable` is not done.
+- **Weights are compared with a tolerance.** The optimizer is iterative; a new security in an existing industry was seen to move earlier weights by about 2.5e-11. The scenario tests above happen to match exactly; the synthetic-pipeline test uses 1e-8.
+- **The industry list is fixed in code.** It is the SIC division map plus `other`. A different classification needs its own declared list; `Panel` rejects a label outside the list.
+- **A security alone in its industry column** has a factor return equal to its own residual return. The build is still prefix invariant, but that column's risk estimate is weak.
+- **A gap is only known once the later row exists.** A sample cut inside the gap does not mark the security as interrupted, so the execution check cannot fire there. The kept rows are the same either way.
+- **A true delisting and a gap are told apart only by a later row.** An interrupted security that later delists for good is still cut at its first gap.
+- **Not covered:** the Compustat link, `point_in_time` and the size universe inside `build_panel` (the mode is passed through and tested, a truncation test of those steps is not), the `trees` method, MVO on the plain synthetic panel, and any real-data effect. No real-data result was rebuilt with the causal mode.
 
 ## Sample windows
 

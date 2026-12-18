@@ -165,6 +165,8 @@ class MvoPortfolio:
     def __call__(self, t: pd.Timestamp, snapshot: Snapshot) -> pd.Series | None:
         i = snapshot.bar
         use = ~np.isnan(self._scores[i]) & ~np.isnan(self._vol[i])
+        if self._history is not None and self._history.asof:
+            use &= self._history.covered(i, self.risk_window)
         ic = self._ic[i]
         if use.sum() < MIN_ASSETS or np.isnan(ic):
             return None
@@ -223,13 +225,19 @@ def backtest_strategy(
     portfolio: str = "mvo",
     cost_rate: float = 0.0,
     borrow_rate: float = 0.0,
+    gap_execution: str | None = None,
     **params: Any,
 ) -> StrategyRun:
     """Build positions from a combination's scores and run them through the engine.
 
     The portfolio settings are a trial of their own: the ledger records them together
     with the identifier of the combination they were applied to.
+
+    ``gap_execution`` is required when the panel marks interrupted listings, and is
+    checked before anything is recorded; see ``market_from_panel``. It is recorded with
+    the trial when set.
     """
+    market = market_from_panel(panel, cost_rate, borrow_rate, gap_execution)
     if portfolio not in PORTFOLIOS:
         raise ValueError(f"unknown portfolio {portfolio!r}; choose from {PORTFOLIOS}")
     unknown = set(params) - set(DEFAULTS[portfolio])
@@ -244,9 +252,12 @@ def backtest_strategy(
         "borrow_rate": borrow_rate,
         **settings,
     }
+    if gap_execution is not None:
+        recorded["gap_execution"] = gap_execution
+    if panel.industry_asof is not None:
+        recorded["industry"] = "asof"
     trial_id = ledger.record(f"portfolio:{portfolio}", recorded, fingerprint(panel))
 
-    market = market_from_panel(panel, cost_rate, borrow_rate)
     if portfolio == "quantile":
         decide = QuantilePortfolio(combination.scores, **settings)
         levels = pd.Series(dtype=int)

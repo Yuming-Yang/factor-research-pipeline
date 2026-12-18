@@ -13,7 +13,7 @@ So a characteristic at ``t`` may be used to form a portfolio that earns the retu
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
@@ -21,6 +21,16 @@ import pandas as pd
 
 class PanelError(ValueError):
     """The inputs do not form a valid panel."""
+
+
+class ExecutionPolicyError(ValueError):
+    """The panel needs an execution rule that the caller has not chosen."""
+
+
+#: Risk-model bucket for an asset with no industry label on file at a date.
+UNCLASSIFIED = "unclassified"
+#: The one rule offered for a position held when a listing is interrupted.
+GAP_EXECUTION = ("liquidate_at_last_close",)
 
 
 @dataclass(frozen=True)
@@ -41,8 +51,35 @@ class Panel:
     #: the universe keeps its returns, so a position held when it drops out still earns
     #: them until it is sold, but it is not investable and gets no forward return.
     universe: pd.DataFrame | None = None
+    #: Industry label per date and asset, as known at the end of each month. Opt-in: when
+    #: set, the risk model reads this and ignores ``industry``. A missing value means no
+    #: label was on file by then. ``industry`` holds one label for the whole history, so
+    #: a label taken from the end of the sample describes earlier months with later
+    #: information; this frame does not.
+    industry_asof: pd.DataFrame | None = None
+    #: Every label ``industry_asof`` may take, declared up front. The risk model has one
+    #: column per declared label at every date, so a label that first appears late does
+    #: not add a column to earlier months. Required with ``industry_asof``.
+    industry_universe: tuple[str, ...] | None = None
+    #: Assets whose listed spell ends at a gap in the source rows and not at their last
+    #: row. What happened to a position over the gap is not in the data; see
+    #: ``factorpipe.backtest.market_from_panel``.
+    interrupted: tuple = ()
 
     def __post_init__(self) -> None:
+        if self.industry_asof is not None:
+            if self.industry_universe is None:
+                raise PanelError("industry_asof needs industry_universe declared with it")
+            if not self.industry_asof.index.equals(
+                self.returns.index
+            ) or not self.industry_asof.columns.equals(self.returns.columns):
+                raise PanelError("industry_asof is not on the same grid as returns")
+            labels = pd.unique(self.industry_asof.to_numpy(dtype=object).ravel())
+            unknown = sorted(str(x) for x in labels if pd.notna(x) and x not in self.declared)
+            if unknown:
+                raise PanelError(f"industry labels outside industry_universe: {unknown[:5]}")
+        if not set(self.interrupted) <= set(self.returns.columns):
+            raise PanelError("interrupted names assets that are not in the panel")
         if self.industry is not None and not self.returns.columns.isin(self.industry.index).all():
             raise PanelError("industry must have a label for every asset")
         _check_grid(self.returns)
@@ -74,9 +111,28 @@ class Panel:
         return self.returns.columns
 
     @property
+    def declared(self) -> tuple[str, ...]:
+        """Industry columns of the as-of risk model: the declared labels, then unclassified."""
+        labels = tuple(dict.fromkeys(self.industry_universe or ()))
+        return labels if UNCLASSIFIED in labels else (*labels, UNCLASSIFIED)
+
+    @property
     def listed(self) -> pd.DataFrame:
         """True where the asset has a return in that month."""
         return self.returns.notna()
+
+    @property
+    def tradable(self) -> pd.DataFrame:
+        """True where the asset is listed, and in the universe, at the end of the month.
+
+        Row ``t`` reads rows up to ``t`` only. This is what a signal formed at ``t`` can
+        know about eligibility. It does not say that a position opened at ``t`` earns a
+        return in ``t+1``; ``investable`` does, by reading ``t+1``.
+        """
+        tradable = self.listed
+        if self.universe is not None:
+            tradable = tradable & self.universe.astype(bool)
+        return tradable
 
     @property
     def investable(self) -> pd.DataFrame:
@@ -86,6 +142,12 @@ class Panel:
         listed in ``t+1``. An asset whose last listed month is ``t`` delisted during
         ``t``, so there is nothing left to buy. The last row is never investable,
         because there is no later month to confirm it.
+
+        Row ``t`` therefore reads row ``t+1``. It marks where a one-month forward return
+        exists (a label), which is not the same as what was tradable at ``t``. Scores,
+        standardization and the risk regression all select on it. For an asset that
+        truly delisted in ``t`` the two agree. For an asset in ``interrupted``, the
+        month before the gap is dropped using the gap itself, which was not known then.
         """
         listed = self.listed
         investable = listed & listed.shift(-1, fill_value=False)
@@ -95,9 +157,7 @@ class Panel:
 
     def with_characteristic(self, name: str, values: pd.DataFrame) -> Panel:
         """A new panel with one characteristic added or replaced."""
-        return Panel(
-            self.returns, {**self.characteristics, name: values}, self.industry, self.universe
-        )
+        return replace(self, characteristics={**self.characteristics, name: values})
 
     def forward_returns(self, horizon: int = 1) -> pd.DataFrame:
         """Compounded return over months ``t+1 .. t+horizon`` of a position opened at ``t``.
@@ -106,10 +166,16 @@ class Panel:
         return) sit in cash at zero return for the rest of the window. The value is
         missing where the asset is not investable at ``t`` or the window runs past the
         end of the sample; partial windows are never returned.
+
+        An asset marked ``interrupted`` ends at a gap in its source rows, not at a
+        delisting, so nothing is known about its value afterwards: a window that runs
+        past its last listed month is missing, not filled with zero.
         """
         if horizon < 1:
             raise ValueError("horizon must be at least 1")
         growth = (1.0 + self.returns).where(self.listed, 1.0)
+        if self.interrupted:
+            growth[list(self.interrupted)] = 1.0 + self.returns[list(self.interrupted)]
         total = pd.DataFrame(1.0, index=self.dates, columns=self.assets)
         for step in range(1, horizon + 1):
             total = total * growth.shift(-step)
