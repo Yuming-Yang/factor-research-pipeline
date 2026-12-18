@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from factorpipe.panel import Panel
+from factorpipe.panel import Panel, PanelError
 from factorpipe.pit import lag_to_availability
 
 # Common stocks of U.S. companies on NYSE, NYSE American and NASDAQ. In the CIZ format
@@ -130,14 +130,25 @@ def truncate(raw: RawData, end: str | pd.Timestamp) -> RawData:
 # --- CRSP: returns, market value, industry, universe -------------------------------------
 
 
+#: How ``crsp_panel`` treats industry labels and interrupted listings.
+PANEL_MODES = ("legacy", "causal")
+
+
 @dataclass(frozen=True)
 class CrspPanel:
     returns: pd.DataFrame
     market_cap: pd.DataFrame
     exchange: pd.DataFrame
-    industry: pd.Series
-    #: Months that were dropped because they lay outside an asset's longest unbroken spell.
+    #: One label per security from its last SIC code. ``None`` in causal mode.
+    industry: pd.Series | None
+    #: Months that were dropped because they lay outside the spell that was kept.
     months_dropped: int
+    #: Label per month and security from the latest SIC code on file by then. Causal mode.
+    industry_asof: pd.DataFrame | None = None
+    #: One row per security that lost rows to the spell rule. Causal mode.
+    lost_coverage: pd.DataFrame | None = None
+    #: Securities whose kept spell ends at a gap, not at their last row. Causal mode.
+    interrupted: tuple = ()
 
 
 def month_end(dates: pd.Series) -> pd.Series:
@@ -145,14 +156,29 @@ def month_end(dates: pd.Series) -> pd.Series:
     return pd.to_datetime(dates).dt.to_period("M").dt.to_timestamp(how="end").dt.normalize()
 
 
-def crsp_panel(crsp: pd.DataFrame) -> CrspPanel:
+def crsp_panel(crsp: pd.DataFrame, mode: str = "legacy") -> CrspPanel:
     """Pivot the monthly file into dates-by-assets frames.
 
-    The panel requires one unbroken listed spell per asset. A security with a gap in its
-    monthly returns keeps its longest spell and loses the rest; the number of months lost
-    is reported. In the CIZ format the monthly return already includes any delisting
-    return, so nothing is merged in here.
+    The panel requires one unbroken listed spell per asset. In the CIZ format the monthly
+    return already includes any delisting return, so nothing is merged in here.
+
+    ``mode="legacy"`` (default) is the build behind the published results. A security
+    with a gap keeps its longest spell, and the industry is its last SIC code, applied to
+    every month. Both read the whole table: a later, longer spell removes an earlier one,
+    and a later code change relabels earlier months. Rows added after a date can change
+    the panel before that date.
+
+    ``mode="causal"`` reads, for month ``t``, rows dated ``t`` or earlier only:
+
+    - a security keeps its first spell and nothing after its first gap. The rows lost
+      are listed in ``lost_coverage`` and the securities in ``interrupted``;
+    - ``industry_asof`` gives the label from the latest SIC code on file by each month,
+      and ``industry`` is ``None``.
+
+    No return is filled in for a gap and no delisting return is assumed in either mode.
     """
+    if mode not in PANEL_MODES:
+        raise ValueError(f"unknown mode {mode!r}; choose from {PANEL_MODES}")
     missing = [c for c in CRSP_COLUMNS if c not in crsp.columns]
     if missing:
         raise ValueError(f"the CRSP table is missing columns {missing}")
@@ -161,8 +187,9 @@ def crsp_panel(crsp: pd.DataFrame) -> CrspPanel:
         raise ValueError("more than one row for a security in one month")
     returns = table.pivot(index="date", columns="permno", values="mthret").astype(float)
     returns = returns.sort_index().asfreq("ME")  # a month with no rows at all becomes a gap
-    kept = _longest_spell(returns.notna())
-    dropped = int((returns.notna() & ~kept).sum().sum())
+    present = returns.notna()
+    kept = _longest_spell(present) if mode == "legacy" else first_spell(present)
+    dropped = int((present & ~kept).sum().sum())
     returns = returns.where(kept).clip(lower=-1.0)
     returns = returns.loc[:, returns.notna().any()]
 
@@ -170,15 +197,80 @@ def crsp_panel(crsp: pd.DataFrame) -> CrspPanel:
         frame = table.pivot(index="date", columns="permno", values=column)
         return frame.reindex(index=returns.index, columns=returns.columns)
 
-    last_sic = table.sort_values("date").groupby("permno")["siccd"].last()
-    industry = last_sic.reindex(returns.columns).map(sic_division).rename("industry")
+    frames = {
+        "returns": returns,
+        "market_cap": aligned("mthcap").astype(float).where(returns.notna()),
+        "exchange": aligned("primaryexch"),
+        "months_dropped": dropped,
+    }
+    if mode == "legacy":
+        last_sic = table.sort_values("date").groupby("permno")["siccd"].last()
+        industry = last_sic.reindex(returns.columns).map(sic_division).rename("industry")
+        return CrspPanel(industry=industry, **frames)
+    lost = lost_coverage(present[returns.columns], kept[returns.columns])
     return CrspPanel(
-        returns=returns,
-        market_cap=aligned("mthcap").astype(float).where(returns.notna()),
-        exchange=aligned("primaryexch"),
-        industry=industry,
-        months_dropped=dropped,
+        industry=None,
+        industry_asof=asof_industry(crsp).reindex(index=returns.index, columns=returns.columns),
+        lost_coverage=lost,
+        interrupted=tuple(lost.index),
+        **frames,
     )
+
+
+def first_spell(present: pd.DataFrame) -> pd.DataFrame:
+    """Keep, for each column, the first run of consecutive True values.
+
+    The counterpart of ``_longest_spell`` that reads past rows only.
+    """
+    opened = present.cumsum().gt(0)
+    closed = (opened & ~present).cumsum().gt(0)
+    return present & ~closed
+
+
+def lost_coverage(present: pd.DataFrame, kept: pd.DataFrame) -> pd.DataFrame:
+    """What the spell rule dropped, one row per security with a row outside its kept spell.
+
+    ``spell_end`` is the last month kept, ``next_row`` the first month with a row after
+    it, ``gap_months`` the months without a row between the two.
+    """
+    rows = {}
+    for asset in present.columns[(present & ~kept).any()]:
+        held = kept.index[kept[asset].to_numpy()]
+        later = present.index[(present[asset] & ~kept[asset]).to_numpy()]
+        after = later[later > held[-1]]
+        between = (present.index > held[-1]) & (present.index < after[0])
+        rows[asset] = {
+            "spell_start": held[0],
+            "spell_end": held[-1],
+            "next_row": after[0],
+            "gap_months": int(between.sum()),
+            "rows_total": int(present[asset].sum()),
+            "rows_kept": len(held),
+            "rows_lost": len(later),
+        }
+    columns = [
+        "spell_start",
+        "spell_end",
+        "next_row",
+        "gap_months",
+        "rows_total",
+        "rows_kept",
+        "rows_lost",
+    ]
+    return pd.DataFrame.from_dict(rows, orient="index", columns=columns).rename_axis("permno")
+
+
+def asof_industry(crsp: pd.DataFrame) -> pd.DataFrame:
+    """Industry label by month and security from the latest SIC code on file by then.
+
+    Row ``t`` reads rows dated ``t`` or earlier only, so adding later rows cannot change
+    it. A row with no code keeps the last code seen. Missing before a security's first
+    code; nothing is filled backward.
+    """
+    table = crsp.assign(date=month_end(crsp["mthcaldt"]))
+    codes = table.pivot(index="date", columns="permno", values="siccd")
+    codes = codes.sort_index().asfreq("ME").ffill()
+    return codes.apply(lambda column: column.map(sic_division, na_action="ignore"))
 
 
 def _longest_spell(present: pd.DataFrame) -> pd.DataFrame:
@@ -211,6 +303,10 @@ _SIC_DIVISIONS = (
     (7000, 8999, "services"),
     (9100, 9999, "public"),
 )
+
+
+#: Every label ``sic_division`` can return, in a fixed order.
+INDUSTRY_UNIVERSE = (*(name for _, _, name in _SIC_DIVISIONS), "other")
 
 
 def sic_division(code: Any) -> str:
@@ -372,9 +468,17 @@ FACTORS = (
 
 
 def build_panel(
-    raw: RawData, size_percentile: float | None = 0.2, start: str | None = None
+    raw: RawData,
+    size_percentile: float | None = 0.2,
+    start: str | None = None,
+    mode: str = "legacy",
 ) -> Panel:
     """From raw WRDS tables to a panel with the eleven factors.
+
+    ``mode`` is passed to ``crsp_panel``. The default, ``"legacy"``, is the build behind
+    the published results and is not prefix invariant; ``"causal"`` gives a panel with
+    as-of industry labels and first-spell listings, whose ``interrupted`` securities need
+    an explicit execution rule before a backtest will run.
 
     ``start`` drops earlier months after the factors are computed, so the first months of
     the panel already have a year of return history behind them.
@@ -385,7 +489,7 @@ def build_panel(
     """
     from factorpipe.risk import trailing_beta
 
-    crsp = crsp_panel(raw.crsp)
+    crsp = crsp_panel(raw.crsp, mode)
     returns, cap = crsp.returns, crsp.market_cap
     dates, assets = returns.index, returns.columns
     annual = annual_variables(link_compustat(raw.compustat, raw.links))
@@ -426,15 +530,36 @@ def build_panel(
         }
         if universe is not None:
             universe = universe.loc[keep, returns.columns]
-    return Panel(returns, characteristics, crsp.industry, universe)
+    if mode == "legacy":
+        return Panel(returns, characteristics, crsp.industry, universe)
+    if crsp.industry_asof is None:
+        raise PanelError("the causal build has no as-of industry labels")
+    return Panel(
+        returns,
+        characteristics,
+        None,
+        universe,
+        industry_asof=crsp.industry_asof.loc[returns.index, returns.columns],
+        industry_universe=INDUSTRY_UNIVERSE,
+        interrupted=tuple(a for a in crsp.interrupted if a in returns.columns),
+    )
 
 
 def restrict_to_universe(panel: Panel) -> Panel:
     """Drop securities that are never in the research universe.
 
-    They can never be scored or held, so this changes no result that is computed on
-    investable assets. It roughly halves the memory the later steps need.
+    They can never be scored or held. It roughly halves the memory the later steps need.
+
+    Which securities are dropped is decided from the whole sample, and the trailing beta
+    is measured against the equal-weighted return of every column, so dropping columns
+    changes betas, risk exposures and weights at earlier dates. A panel with as-of
+    industry labels is therefore refused here.
     """
+    if panel.industry_asof is not None:
+        raise PanelError(
+            "restrict_to_universe picks securities from the whole sample; "
+            "it is not available for a panel with as-of industry labels"
+        )
     if panel.universe is None:
         return panel
     keep = panel.universe.any()

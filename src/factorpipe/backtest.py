@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from factorpipe.panel import Panel
+from factorpipe.panel import GAP_EXECUTION, ExecutionPolicyError, Panel
 
 #: Trades smaller than this fraction of net asset value are floating-point noise.
 MIN_TRADE = 1e-12
@@ -228,7 +228,12 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
     )
 
 
-def market_from_panel(panel: Panel, cost_rate: float = 0.0, borrow_rate: float = 0.0) -> Market:
+def market_from_panel(
+    panel: Panel,
+    cost_rate: float = 0.0,
+    borrow_rate: float = 0.0,
+    gap_execution: str | None = None,
+) -> Market:
     """Turn a panel of monthly total returns into a market the engine can trade.
 
     Each asset gets a total-return price index. The open of month ``t`` equals the close
@@ -237,7 +242,24 @@ def market_from_panel(panel: Panel, cost_rate: float = 0.0, borrow_rate: float =
     month, so it cannot be bought before it has a month-end price. Delisting returns are
     already inside the panel's last monthly return, so the engine's own delisting return
     is zero and the position is cashed at the last close.
+
+    That rule assumes a spell ends with a delisting. For an asset in ``panel.interrupted``
+    it ends at a gap in the source rows, and the data does not say what a position was
+    worth afterwards. The engine does not guess: with such assets in the panel it raises
+    ``ExecutionPolicyError`` unless ``gap_execution`` names the rule to apply. The only
+    rule offered is ``"liquidate_at_last_close"``: the position is cashed at the last
+    month-end price before the gap, with no further return. It is an assumption, stated
+    by the caller, not a fact from the data. A panel that does not mark interrupted
+    assets (the legacy build never does) is not checked.
     """
+    if gap_execution is not None and gap_execution not in GAP_EXECUTION:
+        raise ValueError(f"unknown gap_execution {gap_execution!r}; choose from {GAP_EXECUTION}")
+    if panel.interrupted and gap_execution is None:
+        raise ExecutionPolicyError(
+            f"{len(panel.interrupted)} assets end at a gap in their listing, for example "
+            f"{list(panel.interrupted[:5])}; pass gap_execution to choose how a position "
+            f"held into the gap is closed {GAP_EXECUTION}"
+        )
     returns = panel.returns
     growth = (1.0 + returns).clip(lower=1e-9)
     close = growth.where(returns.notna(), 1.0).cumprod().where(returns.notna())

@@ -14,7 +14,12 @@ Exposure columns:
 
 - one dummy per industry if the panel has industry labels, otherwise a single column of
   ones. Either way the columns add up to one for every asset, so they carry the common
-  market move;
+  market move. With ``Panel.industry`` an asset has one label for all dates, and the
+  columns are the labels found in the whole sample. With ``Panel.industry_asof`` the
+  dummy at each date is the label known at that date, and the columns are the labels
+  declared in ``Panel.industry_universe`` plus ``unclassified`` for an asset with no
+  label yet, so neither a later relabelling nor a later new industry changes an earlier
+  date;
 - market beta, standardized across assets. Standardizing makes it a tilt around the
   average asset, which keeps it from duplicating the market column;
 - each style characteristic, standardized across assets.
@@ -35,7 +40,7 @@ from robust_mvo.covariance import ledoit_wolf
 from robust_mvo.risk_model import FactorRiskModel
 
 from factorpipe.combine import standardize
-from factorpipe.panel import Panel
+from factorpipe.panel import UNCLASSIFIED, Panel
 
 #: Fewest months of factor returns before a factor covariance is estimated.
 MIN_FACTOR_HISTORY = 24
@@ -73,6 +78,27 @@ class RiskHistory:
     factor_returns: np.ndarray
     #: Shape (dates, assets).
     specific_returns: np.ndarray
+    #: True when built from as-of industry labels. An industry column can then be empty
+    #: at a date: its factor return is missing for that month, not zero.
+    asof: bool = False
+    #: Number of leading industry columns in an as-of history.
+    n_industry: int = 0
+
+    def covered(self, bar: int, factor_window: int = 60) -> np.ndarray:
+        """Assets, at decision date ``bar``, whose risk columns all have enough history.
+
+        Only as-of histories can leave an asset uncovered: it loads on an industry column
+        with fewer than ``MIN_FACTOR_HISTORY`` factor returns in the window, because the
+        industry was empty until recently. Such an asset has no estimate of its industry
+        risk, so the optimizer is not offered it.
+        """
+        loads = np.abs(np.nan_to_num(self.exposures[bar])) > 0
+        if not self.asof:
+            return np.ones(len(loads), dtype=bool)
+        window = self.factor_returns[max(0, bar - factor_window) : bar]
+        young = (~np.isnan(window)).sum(axis=0) < MIN_FACTOR_HISTORY
+        young[self.n_industry :] = False
+        return ~loads[:, young].any(axis=1)
 
     def model_at(
         self, bar: int, use: np.ndarray, factor_window: int = 60, specific_window: int = 36
@@ -80,8 +106,18 @@ class RiskHistory:
         """The risk model for the assets in ``use`` at decision date ``bar``.
 
         Returns ``None`` until there are ``MIN_FACTOR_HISTORY`` months of factor returns.
+
+        With as-of labels only the industry columns that some asset in ``use`` loads on enter the
+        model, and a month counts if all of those have a factor return. Pass assets
+        from ``covered`` only: an asset in an industry that was empty until recently
+        leaves too few such months, and no model is returned.
         """
+        exposures = self.exposures[bar][use]
         factors = self.factor_returns[max(0, bar - factor_window) : bar]
+        if self.asof:
+            active = np.abs(np.nan_to_num(exposures)).sum(axis=0) > 0
+            active[self.n_industry :] = True
+            exposures, factors = exposures[:, active], factors[:, active]
         factors = factors[~np.isnan(factors).any(axis=1)]
         if len(factors) < MIN_FACTOR_HISTORY:
             return None
@@ -100,7 +136,7 @@ class RiskHistory:
             return None
         variance = np.where(np.isnan(variance), median, variance)
         variance = np.maximum(variance, SPECIFIC_FLOOR * median)
-        return FactorRiskModel(self.exposures[bar][use], factor_cov, variance)
+        return FactorRiskModel(exposures, factor_cov, variance)
 
 
 def shrunk_covariance(factor_returns: np.ndarray) -> np.ndarray:
@@ -119,11 +155,22 @@ def shrunk_covariance(factor_returns: np.ndarray) -> np.ndarray:
 
 
 def build_risk_history(panel: Panel, styles: Sequence[str], beta_window: int = 36) -> RiskHistory:
-    """Estimate factor and specific returns for every month of the panel."""
+    """Estimate factor and specific returns for every month of the panel.
+
+    With ``panel.industry_asof`` set, the industry dummies vary by date and each month's
+    regression uses the columns that are not empty in that month.
+    """
     investable = panel.investable.to_numpy()
     n_dates, n_assets = investable.shape
 
-    if panel.industry is None:
+    asof = panel.industry_asof is not None
+    if asof:
+        market_names = list(panel.declared)
+        dated = panel.industry_asof.astype(object).where(panel.industry_asof.notna(), UNCLASSIFIED)
+        market_columns = np.stack(
+            [(dated == name).to_numpy(float) for name in market_names], axis=2
+        )
+    elif panel.industry is None:
         market_columns = np.ones((n_assets, 1))
         market_names = ["market"]
     else:
@@ -138,7 +185,7 @@ def build_risk_history(panel: Panel, styles: Sequence[str], beta_window: int = 3
     names = [*market_names, "beta", *styles]
 
     exposures = np.full((n_dates, n_assets, len(names)), np.nan)
-    exposures[:, :, : len(market_names)] = market_columns[None, :, :]
+    exposures[:, :, : len(market_names)] = market_columns if asof else market_columns[None, :, :]
     exposures[:, :, len(market_names) :] = np.transpose(tilts, (0, 2, 1))
     exposures[~investable] = np.nan
 
@@ -147,10 +194,16 @@ def build_risk_history(panel: Panel, styles: Sequence[str], beta_window: int = 3
     specific = np.full((n_dates, n_assets), np.nan)
     for s in range(n_dates):
         rows = ~np.isnan(forward[s])
-        if rows.sum() <= len(names):
-            continue
         x, y = exposures[s][rows], forward[s][rows]
+        active = np.ones(len(names), dtype=bool)
+        if asof:
+            active[: len(market_names)] = (x[:, : len(market_names)] != 0).any(axis=0)
+        if rows.sum() <= active.sum():
+            continue
+        x = x[:, active]
         coefficients, *_ = np.linalg.lstsq(x, y, rcond=None)
-        factor_returns[s] = coefficients
+        factor_returns[s, active] = coefficients
         specific[s, rows] = y - x @ coefficients
-    return RiskHistory(names, exposures, factor_returns, specific)
+    return RiskHistory(
+        names, exposures, factor_returns, specific, asof, len(market_names) if asof else 0
+    )

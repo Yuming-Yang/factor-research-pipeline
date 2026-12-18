@@ -11,8 +11,9 @@ read the whole table and can break that:
 
 This module builds both panels from a small synthetic CRSP table and reports, layer by
 layer, the first date at which they differ: listed mask, investable mask, industry label,
-risk exposures, target weights. It also gives two references that depend on past rows
-only: an as-of industry label and a first-spell rule. Neither is used by the pipeline.
+risk exposures, target weights. ``build(..., mode="causal")`` runs the same comparison on
+the opt-in build of ``crsp_panel``, which uses an as-of industry label and a first-spell
+rule that depend on past rows only. The default build is unchanged.
 
 Everything here is synthetic. No return is filled in for a gap and no delisting return is
 assumed: a rule only decides which of the given rows are kept.
@@ -28,18 +29,28 @@ import pandas as pd
 
 from factorpipe.combine import combine
 from factorpipe.ledger import TrialLedger
-from factorpipe.panel import Panel
+from factorpipe.panel import UNCLASSIFIED, Panel
 from factorpipe.portfolio import backtest_strategy
 from factorpipe.risk import build_risk_history
 from factorpipe.wrds_data import (
-    _SIC_DIVISIONS,
+    INDUSTRY_UNIVERSE,
     _longest_spell,
+    asof_industry,
     crsp_panel,
+    first_spell,
     month_end,
-    sic_division,
 )
 
-SCENARIOS = ("stable", "sic_change", "post_gap_spell")
+__all__ = [
+    "asof_industry",
+    "build",
+    "first_divergence",
+    "first_spell",
+    "spell_tradeoff",
+    "synthetic_crsp",
+]
+
+SCENARIOS = ("stable", "sic_change", "post_gap_spell", "new_asset", "missing_sic")
 LAYERS = ("listed", "investable", "industry", "exposures", "weights")
 STYLES = ("size", "reversal")
 
@@ -50,6 +61,8 @@ N_STABLE = 40
 #: The security whose SIC code changes, or whose listing has a gap.
 SPECIAL = 9001
 _SIC_CODES = (3571, 6021, 7372)  # manufacturing, finance, services
+#: A division none of the stable securities is in.
+_NEW_DIVISION_SIC = 100  # agriculture
 #: The pipeline's 2% position cap binds on every one of 41 securities, which would hide
 #: the risk model behind the cap. The diagnostic loosens it; the default is untouched.
 MAX_POSITION = 0.25
@@ -63,7 +76,10 @@ def synthetic_crsp(scenario: str, seed: int = 0) -> pd.DataFrame:
     in every scenario. ``sic_change`` adds one security that moves from manufacturing to
     finance in the month after the short build ends. ``post_gap_spell`` adds one that is
     listed for months 6 to 17, has no rows for months 18 to 37, and is listed again for
-    months 38 to 53, a longer spell than the first.
+    months 38 to 53, a longer spell than the first. ``new_asset`` adds one that is first
+    listed four months after the short build ends, in a division no other security is in.
+    ``missing_sic`` adds one with no SIC code until the month after the short build ends,
+    when it is coded as finance.
     """
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario!r}; choose from {SCENARIOS}")
@@ -89,8 +105,13 @@ def synthetic_crsp(scenario: str, seed: int = 0) -> pd.DataFrame:
             sic[:] = _SIC_CODES[0]
             if scenario == "sic_change":
                 sic[TRUNCATED_MONTHS:] = _SIC_CODES[1]
-            else:
+            elif scenario == "post_gap_spell":
                 months = np.r_[6:18, 38:54]
+            elif scenario == "new_asset":
+                sic[:] = _NEW_DIVISION_SIC
+                months = np.arange(TRUNCATED_MONTHS + 4, EXTENDED_MONTHS)
+            else:
+                sic = np.where(months < TRUNCATED_MONTHS, np.nan, _SIC_CODES[1])
         frames.append(
             pd.DataFrame(
                 {
@@ -116,24 +137,38 @@ class Build:
     weights: pd.DataFrame
 
 
-def build(crsp: pd.DataFrame, ledger_path: str | Path) -> Build:
+def build(
+    crsp: pd.DataFrame,
+    ledger_path: str | Path,
+    mode: str = "legacy",
+    gap_execution: str | None = None,
+) -> Build:
     """Panel, structural risk exposures and mean-variance target weights from CRSP rows.
 
     The panel comes from ``crsp_panel`` as it is, so the industry label and the spell
-    rule are the pipeline's own. Size and reversal are the two characteristics, since
-    they need nothing but the CRSP table.
+    rule are the pipeline's own, in either ``mode``. Size and reversal are the two
+    characteristics, since they need nothing but the CRSP table.
     """
-    crsp_frames = crsp_panel(crsp)
+    crsp_frames = crsp_panel(crsp, mode)
     returns = crsp_frames.returns
     characteristics = {
         "size": -np.log(crsp_frames.market_cap.where(crsp_frames.market_cap > 0)),
         "reversal": -returns,
     }
-    panel = Panel(returns, characteristics, crsp_frames.industry)
+    panel = Panel(
+        returns,
+        characteristics,
+        crsp_frames.industry,
+        industry_asof=crsp_frames.industry_asof,
+        industry_universe=None if mode == "legacy" else INDUSTRY_UNIVERSE,
+        interrupted=crsp_frames.interrupted,
+    )
     history = build_risk_history(panel, STYLES)
     ledger = TrialLedger(Path(ledger_path))
     combination = combine(panel, "equal", ledger=ledger)
-    run = backtest_strategy(panel, combination, ledger=ledger, max_position=MAX_POSITION)
+    run = backtest_strategy(
+        panel, combination, ledger=ledger, gap_execution=gap_execution, max_position=MAX_POSITION
+    )
     weights = pd.DataFrame(run.targets).T.reindex(columns=panel.assets)
     return Build(panel, history.exposures, history.names, weights)
 
@@ -162,9 +197,15 @@ def first_divergence(truncated: Build, extended: Build) -> pd.DataFrame:
         return frame.reindex(index=decisions, columns=wanted)
 
     def industry(b: Build) -> pd.DataFrame:
-        labels = b.panel.industry.reindex(assets)
         listed = b.panel.listed.reindex(index=dates, columns=assets, fill_value=False)
-        return listed.replace({True: 1.0, False: np.nan}).mul(labels.map(_code), axis=1)
+        if b.panel.industry_asof is not None:
+            labels = b.panel.industry_asof.reindex(index=dates, columns=assets)
+            codes = labels.astype(object).where(labels.notna(), UNCLASSIFIED).map(_code)
+            return codes.where(listed)
+        labels = b.panel.industry.reindex(assets)
+        return listed.replace({True: 1.0, False: np.nan}).mul(
+            labels.map(_code, na_action="ignore"), axis=1
+        )
 
     layers = {
         "listed": lambda b: b.panel.listed.reindex(index=dates, columns=assets, fill_value=False),
@@ -197,31 +238,8 @@ def first_divergence(truncated: Build, extended: Build) -> pd.DataFrame:
 
 def _code(label: str) -> float:
     """A number per industry label, so labels compare like the other layers."""
-    names = sorted({name for _, _, name in _SIC_DIVISIONS} | {"other"})
+    names = sorted({*INDUSTRY_UNIVERSE, UNCLASSIFIED})
     return float(names.index(label))
-
-
-def asof_industry(crsp: pd.DataFrame) -> pd.DataFrame:
-    """Industry label by month and security from the latest SIC code on file by then.
-
-    A reference for comparison, not used by the pipeline: the panel holds one label per
-    security. Row ``t`` reads rows dated ``t`` or earlier only, so adding later rows
-    cannot change it. Missing before a security's first row.
-    """
-    table = crsp.assign(date=month_end(crsp["mthcaldt"]))
-    codes = table.pivot(index="date", columns="permno", values="siccd")
-    codes = codes.sort_index().asfreq("ME").ffill()
-    return codes.apply(lambda column: column.map(sic_division, na_action="ignore"))
-
-
-def first_spell(present: pd.DataFrame) -> pd.DataFrame:
-    """Keep, for each column, the first run of consecutive True values.
-
-    The counterpart of ``_longest_spell`` that reads past rows only.
-    """
-    opened = present.cumsum().gt(0)
-    closed = (opened & ~present).cumsum().gt(0)
-    return present & ~closed
 
 
 def spell_tradeoff(crsp: pd.DataFrame, cutoff: pd.Timestamp, permno: int) -> pd.DataFrame:
