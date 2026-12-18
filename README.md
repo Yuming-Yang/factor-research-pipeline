@@ -234,6 +234,7 @@ Low volatility and low beta have a clearly positive rank IC and no return spread
 - **A combination that is scored but never backtested does not count** toward the deflated Sharpe ratio. Comparing many combinations by IC and backtesting only the best understates the search.
 - **Only backtests that return a result are counted.** One that fails part way through leaves a trial line and no result, and is not counted. A trial is identified by its method, settings and data, not by the code version, so rerunning after a code change replaces the earlier result instead of adding a trial.
 - **The risk model is simple.** No size factor, unweighted regressions, one industry label per asset for the whole sample. It overstates the risk of factor tilts and does not make a book beta or industry neutral; that would take an optimizer constraint.
+- **Two CRSP rules look ahead.** One industry label per asset is the last SIC code in the table, and an asset keeps only its longest listing spell, so later rows can change earlier months. [WINDOW_AUDIT.md](WINDOW_AUDIT.md) shows both on synthetic data, with the sample window behind each published statistic. The effect on the real-data results is not measured.
 - **Costs are linear.** No market impact, one borrow rate for every asset.
 - **Monthly bars.** No daily data, so no intramonth timing and no volatility measured from daily returns.
 - **Three factor definitions are simplified** against their papers (volatility, share issuance, beta). DECISIONS.md lists how.
@@ -247,7 +248,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-218 tests. The suite runs without network access and without paid services.
+232 tests. The suite runs without network access and without paid services.
 
 ## License
 
