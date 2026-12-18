@@ -21,6 +21,8 @@ from factorpipe.stress import (
     THIN_LATE,
     StressConfig,
     StressRun,
+    _cell,
+    _markdown,
     calibration,
     equal_weight,
     factor_window,
@@ -524,6 +526,57 @@ def test_shock_attribution_adds_up_and_needs_the_next_month(runs):
         assert parts["factor"] + parts["specific"] == pytest.approx(realized, abs=1e-12)
     with pytest.raises(ValueError, match="next month"):
         shock_attribution(result, "mvo", len(result.panel.dates) - 1)
+
+
+@pytest.mark.parametrize(
+    ("value", "spec", "text"),
+    [
+        (0.0, ".2%", "0.00%"),
+        (-0.0, ".2%", "0.00%"),
+        (1.7e-17, ".2%", "0.00%"),
+        (-1.7e-17, ".2%", "0.00%"),
+        (-0.00004, ".2%", "0.00%"),
+        (-0.00006, ".2%", "-0.01%"),
+        (-0.2625, ".2%", "-26.25%"),
+        (0.2625, ".2%", "26.25%"),
+        (-0.004, ".2f", "0.00"),
+        (-5.04, ".2f", "-5.04"),
+        (-0.4, ".0f", "0"),
+        (-3, ".0f", "-3"),
+        (-0.0, "g", "0"),
+        (0.0, "g", "0"),
+        (-2.5e-19, "g", "-2.5e-19"),
+        (-0.0, ".2e", "0.00e+00"),
+        (-1.26e-06, ".2e", "-1.26e-06"),
+        (np.float64(-0.0), ".1%", "0.0%"),
+    ],
+)
+def test_rounded_zero_is_shown_without_a_sign(value, spec, text):
+    assert _cell(value, spec) == text
+
+
+def test_table_text_does_not_depend_on_the_sign_of_a_rounded_zero():
+    def table(zero: float) -> str:
+        frame = pd.DataFrame(
+            {"part": [zero, -0.2625, np.nan], "count": [3, -2, 0]},
+            index=pd.Index(["a", "b", "c"], name="book"),
+        )
+        return _markdown(frame, {"part": ".2%", "count": ".0f"})
+
+    expected = (
+        "| book | part | count |\n| --- | --- | --- |\n"
+        "| a | 0.00% | 3 |\n| b | -26.25% | -2 |\n| c | n/a | 0 |"
+    )
+    for zero in (0.0, -0.0, 1.7e-17, -1.7e-17, -2.5e-19):
+        assert table(zero) == expected
+
+
+def test_report_has_no_negative_zero(tables):
+    text = render_report(tables)
+    for cell in text.replace("\n", "|").split("|"):
+        stripped = cell.strip().rstrip("%")
+        if stripped.startswith("-") and stripped[1:].replace(".", "").isdigit():
+            assert float(stripped) != 0.0, cell
 
 
 def test_report_file_is_what_the_script_writes(tables):

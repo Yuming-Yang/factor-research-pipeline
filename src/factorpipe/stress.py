@@ -840,6 +840,15 @@ def factor_shock(config: StressConfig = SHOCK) -> tuple[pd.DataFrame, dict[str, 
 # --- report --------------------------------------------------------------------------
 
 
+def _cell(value: float, spec: str) -> str:
+    """Format a number for a table. A value that rounds to zero is shown without a sign.
+
+    Uses the ``z`` format option, so ``-0.00%`` and ``0.00%`` are the same text whatever
+    the sign of the zero or of the rounding error behind it. Only the text is changed.
+    """
+    return format(float(value), "z" + spec)
+
+
 def _markdown(table: pd.DataFrame, formats: Mapping[str, str]) -> str:
     """A pipe table. ``formats`` maps a column to its format; index levels come first."""
     flat = table.reset_index()
@@ -853,7 +862,7 @@ def _markdown(table: pd.DataFrame, formats: Mapping[str, str]) -> str:
             elif pd.isna(value):
                 cells.append("n/a")
             else:
-                cells.append(format(value, formats.get(column, "g")))
+                cells.append(_cell(value, formats.get(column, "g")))
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
@@ -1067,7 +1076,8 @@ def render_report(tables: Mapping[str, Any]) -> str:
         "",
         f"No lookahead: over the {sp['dates']:.0f} decisions before the shock month, the"
         " largest difference from a run on the same panel without the shock is"
-        f" {sp['weights']:g} in weights and {sp['variance']:g} in ex-ante variances.",
+        f" {_cell(sp['weights'], 'g')} in weights and {_cell(sp['variance'], 'g')} in"
+        " ex-ante variances.",
         "",
     ]
     return "\n".join(parts)

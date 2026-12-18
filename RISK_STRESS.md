@@ -99,7 +99,7 @@ The return of the shock month, split ex post with that month's cross-sectional r
 | book | shock-month return | in ex-ante vols | factor part | specific part |
 | --- | --- | --- | --- | --- |
 | mvo | 1.64% | 1.00 | 1.71% | -0.06% |
-| industry_tilt | -26.25% | -5.04 | -26.25% | -0.00% |
-| equal_weight | -2.78% | -1.26 | -2.78% | -0.00% |
+| industry_tilt | -26.25% | -5.04 | -26.25% | 0.00% |
+| equal_weight | -2.78% | -1.26 | -2.78% | 0.00% |
 
 No lookahead: over the 72 decisions before the shock month, the largest difference from a run on the same panel without the shock is 0 in weights and 0 in ex-ante variances.
