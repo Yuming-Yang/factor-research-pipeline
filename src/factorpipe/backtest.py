@@ -37,6 +37,14 @@ the decision at ``t`` sees it, whether or not the asset has a bar at ``t+1``. Wh
   and turns the result into cash. Both are assumptions made by the caller. Each event
   is listed in ``BacktestRun.gap_events`` with the return that was assumed and the
   cash it added, so assumed profit and loss can be told apart from observed returns.
+
+Net asset value at or below zero. Leverage, losses and costs can take the book's value to
+zero or below. The engine then keeps going: an order is ``weight * nav / price``, so with a
+negative value every target changes sign, a long target is filled as a short, and the
+return ``nav[t] / nav[t-1] - 1`` is positive when the book loses more. Those bars are not
+results. ``run_backtest(..., raise_on_insolvency=True)`` raises ``InsolventBookError`` at
+the first bar where the value is not positive, either when orders are sized or at the
+close. It is off by default, and a run that stays solvent is the same with it on.
 """
 
 from __future__ import annotations
@@ -51,6 +59,22 @@ from factorpipe.panel import GAP_EXECUTION, ExecutionPolicyError, Panel
 
 #: Trades smaller than this fraction of net asset value are floating-point noise.
 MIN_TRADE = 1e-12
+
+
+class InsolventBookError(RuntimeError):
+    """The book's net asset value is zero or negative.
+
+    ``stage`` is ``"fill"`` when the value orders are sized from is not positive and
+    ``"close"`` when the value after the close is not. ``nav`` holds the values at the
+    closes before ``date``; ``value`` is the one that failed.
+    """
+
+    def __init__(self, date: pd.Timestamp, bar: int, value: float, stage: str, nav: pd.Series):
+        super().__init__(
+            f"net asset value is {value:.6g} at the {stage} of {date.date()} (bar {bar}); "
+            "weights and returns are undefined from here on"
+        )
+        self.date, self.bar, self.value, self.stage, self.nav = date, bar, value, stage, nav
 
 
 @dataclass(frozen=True)
@@ -187,12 +211,24 @@ def check_gap_rule(gap_execution: str | None, gap_return: float | None) -> None:
 Decide = Callable[[pd.Timestamp, Snapshot], "pd.Series | None"]
 
 
-def run_backtest(market: Market, decide: Decide) -> BacktestRun:
+def run_backtest(
+    market: Market, decide: Decide, *, raise_on_insolvency: bool = False
+) -> BacktestRun:
     """Run ``decide`` through ``market``.
 
     ``decide(t, snapshot)`` returns target weights as fractions of net asset value,
     indexed by asset. Assets left out are targeted at zero; ``None`` means no order.
+
+    With ``raise_on_insolvency`` the run stops with ``InsolventBookError`` at the first
+    bar whose net asset value is zero or negative, before any order is sized from it and
+    before ``decide`` sees it. See the module docstring.
     """
+
+    def solvent(value: float, i: int, stage: str) -> None:
+        if raise_on_insolvency and not value > 0.0:
+            so_far = pd.Series(navs, index=dates[: len(navs)], name="nav")
+            raise InsolventBookError(dates[i], i, float(value), stage, so_far)
+
     dates, assets = market.dates, market.assets
     n_assets = len(assets)
     opens = market.open.to_numpy(dtype=float)
@@ -232,6 +268,7 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
         if gap.any():
             # Orders are sized from the value before any fill, as in the block below.
             nav_gap = cash + _value(shares, last_close).sum()
+            solvent(nav_gap, i, "fill")
             asked = weights if pending is None else pending
             exits = gap & (asked == 0.0)
             cash += float(_value(shares, last_close)[exits].sum())
@@ -280,6 +317,7 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
             tradable = ~np.isnan(price)
             mark = np.where(tradable, price, last_close)
             nav_fill = cash + _value(shares, mark).sum()
+            solvent(nav_fill, i, "fill")
             safe_price = np.where(tradable, price, 1.0)
             wanted = np.where(tradable, pending * nav_fill / safe_price, shares)
             wanted = np.where(no_short, np.maximum(wanted, np.minimum(shares, 0.0)), wanted)
@@ -316,6 +354,7 @@ def run_backtest(market: Market, decide: Decide) -> BacktestRun:
         fee = market.borrow_rate * float(-value[value < 0].sum())
         cash -= fee
         nav = cash + float(value.sum())
+        solvent(nav, i, "close")
         weights = value / nav
         navs.append(nav)
         held.append(weights)

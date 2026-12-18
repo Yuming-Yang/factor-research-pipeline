@@ -28,7 +28,7 @@ from factorpipe.combine import Combination, factor_returns, standardize
 from factorpipe.evaluation import MIN_ASSETS, information_coefficient
 from factorpipe.ledger import TrialLedger, fingerprint
 from factorpipe.panel import Panel
-from factorpipe.risk import build_risk_history
+from factorpipe.risk import FACTOR_HISTORIES, build_risk_history
 from factorpipe.sharpe import sharpe_ratio
 
 PORTFOLIOS = ("quantile", "mvo")
@@ -125,6 +125,10 @@ class MvoPortfolio:
       factor covariance is the Ledoit-Wolf estimate on their returns, and idiosyncratic
       variance is trailing total variance minus the factor part, floored at a quarter of
       the total. It has no market or industry risk and is kept for comparison.
+
+    ``factor_history`` is read by the structural model only; see ``factorpipe.risk``.
+    ``"pairwise"`` keeps a factor with a short history from shortening the covariance
+    window of the other factors.
     """
 
     panel: Panel
@@ -141,6 +145,7 @@ class MvoPortfolio:
     vol_window: int = 36
     risk_window: int = 60
     risk_model: str = "structural"
+    factor_history: str = "complete"
     #: Degradation level of each solve, by decision date (0 = full problem solved).
     levels: dict[pd.Timestamp, int] = field(default_factory=dict)
     #: Target weights returned at each decision date, before any drift.
@@ -149,6 +154,10 @@ class MvoPortfolio:
     def __post_init__(self) -> None:
         if self.risk_model not in RISK_MODELS:
             raise ValueError(f"risk_model must be one of {RISK_MODELS}")
+        if self.factor_history not in FACTOR_HISTORIES:
+            raise ValueError(f"factor_history must be one of {FACTOR_HISTORIES}")
+        if self.factor_history != "complete" and self.risk_model != "structural":
+            raise ValueError("factor_history is read by risk_model='structural' only")
         self._history = (
             build_risk_history(self.panel, self.factors)
             if self.risk_model == "structural"
@@ -192,7 +201,9 @@ class MvoPortfolio:
 
     def _risk_at(self, i: int, use: np.ndarray, vol: np.ndarray) -> FactorRiskModel | None:
         if self._history is not None:
-            return self._history.model_at(i, use, self.risk_window, self.vol_window)
+            return self._history.model_at(
+                i, use, self.risk_window, self.vol_window, self.factor_history
+            )
         # Factor returns formed before t are realized by t; the one formed at t is not.
         history = self._factor_returns[max(0, i - self.risk_window) : i]
         history = history[~np.isnan(history).any(axis=1)]
@@ -227,6 +238,8 @@ def backtest_strategy(
     borrow_rate: float = 0.0,
     gap_execution: str | None = None,
     gap_return: float | None = None,
+    factor_history: str = "complete",
+    raise_on_insolvency: bool = False,
     **params: Any,
 ) -> StrategyRun:
     """Build positions from a combination's scores and run them through the engine.
@@ -242,6 +255,11 @@ def backtest_strategy(
     that meets a month with no return. That is only found while the backtest runs, so
     ``ExecutionPolicyError`` is then raised after the trial is recorded, and the trial is
     left without a result. Positions closed under the rule are in ``run.gap_events``.
+
+    ``factor_history`` goes to ``MvoPortfolio`` and is recorded with the trial when it is
+    not the default. ``raise_on_insolvency`` goes to ``run_backtest``; it changes no
+    number, so it is not recorded, and ``InsolventBookError`` likewise leaves the trial
+    without a result.
     """
     market = market_from_panel(panel, cost_rate, borrow_rate, gap_execution, gap_return)
     if portfolio not in PORTFOLIOS:
@@ -252,6 +270,12 @@ def backtest_strategy(
     settings = {**DEFAULTS[portfolio], **params}
     if settings.get("risk_model", "structural") not in RISK_MODELS:
         raise ValueError(f"risk_model must be one of {RISK_MODELS}")
+    if factor_history not in FACTOR_HISTORIES:
+        raise ValueError(f"factor_history must be one of {FACTOR_HISTORIES}")
+    if factor_history != "complete" and (
+        portfolio != "mvo" or settings["risk_model"] != "structural"
+    ):
+        raise ValueError("factor_history is read by the structural mvo portfolio only")
     recorded = {
         "combination": combination.trial_id,
         "cost_rate": cost_rate,
@@ -266,12 +290,14 @@ def backtest_strategy(
         recorded["signal_mask"] = panel.signal_mask
     if panel.industry_asof is not None:
         recorded["industry"] = "asof"
+    if factor_history != "complete":
+        recorded["factor_history"] = factor_history
     trial_id = ledger.record(f"portfolio:{portfolio}", recorded, fingerprint(panel))
 
     if portfolio == "quantile":
         decide = QuantilePortfolio(combination.scores, **settings)
         levels = pd.Series(dtype=int)
-        run = run_backtest(market, decide)
+        run = run_backtest(market, decide, raise_on_insolvency=raise_on_insolvency)
     else:
         decide = MvoPortfolio(
             panel,
@@ -280,9 +306,10 @@ def backtest_strategy(
             horizon=combination.params["horizon"],
             embargo=combination.params["embargo"],
             cost_rate=cost_rate,
+            factor_history=factor_history,
             **settings,
         )
-        run = run_backtest(market, decide)
+        run = run_backtest(market, decide, raise_on_insolvency=raise_on_insolvency)
         levels = pd.Series(decide.levels, dtype=int)
     targets = getattr(decide, "targets", {})
     active = run.active_returns

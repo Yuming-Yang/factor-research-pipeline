@@ -413,6 +413,8 @@ def run_stress(
         raise ExecutionPolicyError("run_stress needs an explicit gap_execution rule")
     if covariance not in COVARIANCES:
         raise ValueError(f"covariance must be one of {COVARIANCES}")
+    if covariance == "sample" and params.get("factor_history", "complete") != "complete":
+        raise ValueError("covariance='sample' is defined on complete months only")
     probes = dict(probes or {})
     if "mvo" in probes:
         raise ValueError("'mvo' is the optimizer's book and cannot name a probe")

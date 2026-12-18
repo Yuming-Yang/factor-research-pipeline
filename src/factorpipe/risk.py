@@ -27,6 +27,16 @@ Exposure columns:
 Dollar neutrality removes the market column's contribution exactly. A book that is long
 high-beta and short low-beta assets is still exposed to the market through the beta
 column, and the optimizer now sees that as risk.
+
+Factor covariance and missing factor returns. With as-of labels an industry can be empty
+for part of the window, and its factor return is then missing. ``factor_history`` chooses
+what the covariance at a decision date is estimated from:
+
+- ``"complete"`` (default): the months in which every factor in the model has a return.
+  One factor with a short history shortens the window of all of them.
+- ``"pairwise"``: each factor keeps the months it has, and each pair of factors the
+  months they share (``pairwise_shrunk_covariance``). A decision whose window has no
+  missing factor return gets the ``"complete"`` estimate, bit for bit.
 """
 
 from __future__ import annotations
@@ -36,7 +46,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from robust_mvo.covariance import ledoit_wolf
+from robust_mvo.covariance import ledoit_wolf, psd_floor
 from robust_mvo.risk_model import FactorRiskModel
 
 from factorpipe.combine import standardize
@@ -44,6 +54,10 @@ from factorpipe.panel import UNCLASSIFIED, Panel
 
 #: Fewest months of factor returns before a factor covariance is estimated.
 MIN_FACTOR_HISTORY = 24
+#: How the factor covariance treats months in which some factor has no return.
+FACTOR_HISTORIES = ("complete", "pairwise")
+#: Smallest eigenvalue left in a pairwise correlation matrix, as a share of the largest.
+EIGENVALUE_FLOOR = 1e-8
 #: Fewest months of specific returns before an asset gets its own specific variance.
 MIN_SPECIFIC_HISTORY = 12
 #: A specific variance is never set below this share of the cross-sectional median.
@@ -120,7 +134,12 @@ class RiskHistory:
         return ~loads[:, young].any(axis=1)
 
     def model_at(
-        self, bar: int, use: np.ndarray, factor_window: int = 60, specific_window: int = 36
+        self,
+        bar: int,
+        use: np.ndarray,
+        factor_window: int = 60,
+        specific_window: int = 36,
+        factor_history: str = "complete",
     ) -> FactorRiskModel | None:
         """The risk model for the assets in ``use`` at decision date ``bar``.
 
@@ -130,17 +149,32 @@ class RiskHistory:
         model, and a month counts if all of those have a factor return. Pass assets
         from ``covered`` only: an asset in an industry that was empty until recently
         leaves too few such months, and no model is returned.
+
+        ``factor_history="pairwise"`` keeps, for each factor, every month of the window in
+        which it has a return, so a factor with a short history does not shorten the
+        others. No model is returned unless every pair of factors shares at least
+        ``MIN_FACTOR_HISTORY`` months. When no factor return is missing in the months of
+        the window that have any, the estimate is the ``"complete"`` one.
         """
+        if factor_history not in FACTOR_HISTORIES:
+            raise ValueError(f"factor_history must be one of {FACTOR_HISTORIES}")
         exposures = self.exposures[bar][use]
         factors = self.factor_returns[max(0, bar - factor_window) : bar]
         if self.asof:
             active = np.abs(np.nan_to_num(exposures)).sum(axis=0) > 0
             active[self.n_industry :] = True
             exposures, factors = exposures[:, active], factors[:, active]
-        factors = factors[~np.isnan(factors).any(axis=1)]
-        if len(factors) < MIN_FACTOR_HISTORY:
-            return None
-        factor_cov = shrunk_covariance(factors)
+        missing = np.isnan(factors)
+        if factor_history == "pairwise" and missing[~missing.all(axis=1)].any():
+            seen = (~missing).astype(float)
+            if (seen.T @ seen).min() < MIN_FACTOR_HISTORY:
+                return None
+            factor_cov = pairwise_shrunk_covariance(factors)
+        else:
+            factors = factors[~missing.any(axis=1)]
+            if len(factors) < MIN_FACTOR_HISTORY:
+                return None
+            factor_cov = shrunk_covariance(factors)
 
         specific = self.specific_returns[max(0, bar - specific_window) : bar][:, use]
         present = ~np.isnan(specific)
@@ -170,6 +204,55 @@ def shrunk_covariance(factor_returns: np.ndarray) -> np.ndarray:
     scale = factor_returns.std(axis=0, ddof=0)
     scale = np.where(scale > 0, scale, 1.0)
     correlation, _ = ledoit_wolf(factor_returns / scale)
+    return correlation * np.outer(scale, scale)
+
+
+def pairwise_shrunk_covariance(factor_returns: np.ndarray) -> np.ndarray:
+    """``shrunk_covariance`` for factor returns with missing values.
+
+    Each factor's mean and volatility come from the months it has. The correlation of two
+    factors is the mean product of their standardized returns over the months both have.
+    The correlations are then shrunk toward zero with one intensity, the Ledoit-Wolf
+    formula with each entry's sampling variance taken over that entry's own months. With
+    no missing value this is ``shrunk_covariance`` up to rounding.
+
+    Correlations estimated over different months need not form a positive semidefinite
+    matrix. If the shrunk matrix has an eigenvalue below ``EIGENVALUE_FLOOR`` times its
+    largest, those eigenvalues are raised to that level and the diagonal is scaled back,
+    so every variance is still the one estimated from the factor's own months. The result
+    is symmetric and positive semidefinite, and positive definite when every factor
+    varies. A matrix that needs no repair is not touched.
+
+    Every pair of factors must share at least one month.
+    """
+    x = np.asarray(factor_returns, dtype=float)
+    seen = ~np.isnan(x)
+    count = seen.sum(axis=0)
+    shared = seen.T.astype(float) @ seen.astype(float)
+    if x.ndim != 2 or shared.size == 0 or shared.min() < 1:
+        raise ValueError("every pair of factors needs a month in which both have a return")
+    mean = np.where(seen, x, 0.0).sum(axis=0) / count
+    centred = np.where(seen, x - mean, 0.0)
+    scale = np.sqrt((centred**2).sum(axis=0) / count)
+    scale = np.where(scale > 0, scale, 1.0)
+    z = centred / scale
+
+    n = x.shape[1]
+    s = (z.T @ z) / shared
+    s = (s + s.T) / 2
+    m = np.trace(s) / n
+    d2 = (np.sum(s * s) - 2 * m * np.trace(s) + n * m * m) / n
+    squares = z**2
+    bbar2 = float(np.sum((squares.T @ squares) / shared**2 - s * s / shared)) / n
+    delta = 0.0 if d2 <= 0 else min(max(bbar2, 0.0), d2) / d2
+    correlation = delta * m * np.eye(n) + (1.0 - delta) * s
+
+    repaired, raised = psd_floor(correlation, rel_floor=EIGENVALUE_FLOOR)
+    if raised:
+        diagonal = np.diag(repaired)
+        back = np.sqrt(np.diag(correlation) / diagonal)
+        correlation = repaired * np.outer(back, back)
+        correlation = (correlation + correlation.T) / 2
     return correlation * np.outer(scale, scale)
 
 
