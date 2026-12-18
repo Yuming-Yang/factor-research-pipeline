@@ -239,6 +239,7 @@ def backtest_strategy(
     gap_execution: str | None = None,
     gap_return: float | None = None,
     factor_history: str = "complete",
+    raise_on_insolvency: bool = False,
     **params: Any,
 ) -> StrategyRun:
     """Build positions from a combination's scores and run them through the engine.
@@ -256,7 +257,9 @@ def backtest_strategy(
     left without a result. Positions closed under the rule are in ``run.gap_events``.
 
     ``factor_history`` goes to ``MvoPortfolio`` and is recorded with the trial when it is
-    not the default.
+    not the default. ``raise_on_insolvency`` goes to ``run_backtest``; it changes no
+    number, so it is not recorded, and ``InsolventBookError`` likewise leaves the trial
+    without a result.
     """
     market = market_from_panel(panel, cost_rate, borrow_rate, gap_execution, gap_return)
     if portfolio not in PORTFOLIOS:
@@ -294,7 +297,7 @@ def backtest_strategy(
     if portfolio == "quantile":
         decide = QuantilePortfolio(combination.scores, **settings)
         levels = pd.Series(dtype=int)
-        run = run_backtest(market, decide)
+        run = run_backtest(market, decide, raise_on_insolvency=raise_on_insolvency)
     else:
         decide = MvoPortfolio(
             panel,
@@ -306,7 +309,7 @@ def backtest_strategy(
             factor_history=factor_history,
             **settings,
         )
-        run = run_backtest(market, decide)
+        run = run_backtest(market, decide, raise_on_insolvency=raise_on_insolvency)
         levels = pd.Series(decide.levels, dtype=int)
     targets = getattr(decide, "targets", {})
     active = run.active_returns
