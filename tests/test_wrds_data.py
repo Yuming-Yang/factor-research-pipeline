@@ -18,6 +18,7 @@ from factorpipe.wrds_data import (
     save_raw,
     sic_division,
     size_universe,
+    truncate,
 )
 
 MONTHS = pd.date_range("2018-01-31", periods=8, freq="ME")
@@ -435,3 +436,18 @@ def test_dropping_securities_never_in_the_universe_changes_nothing_investable():
     assert list(small.industry.index) == list(kept)
     plain = Panel(panel.returns)
     assert restrict_to_universe(plain) is plain
+
+
+def test_causal_beta_is_bit_for_bit_equal_when_later_rows_are_cut():
+    """Rows after ``t`` do not move the causal beta characteristic at ``t`` or earlier."""
+    raw = made_up_market(60, 72, 0)
+    dates = np.sort(raw.crsp["mthcaldt"].unique())
+    stops = (raw.crsp["permno"] == 10007) & (raw.crsp["mthcaldt"] > dates[50])
+    raw = RawData(raw.crsp[~stops], raw.compustat, raw.links)
+    cut = pd.Timestamp(dates[48])
+    whole = build_panel(raw, mode="causal")
+    short = build_panel(truncate(raw, cut), mode="causal")
+    assets = short.assets
+    np.testing.assert_array_equal(
+        whole.characteristics["beta"].loc[:cut, assets], short.characteristics["beta"]
+    )

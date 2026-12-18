@@ -501,7 +501,9 @@ def build_panel(
     # Return over months t-11 .. t-1: skip the most recent month, as in Jegadeesh and Titman.
     log_growth = np.log((1.0 + returns).clip(lower=1e-9)).where(listed)
     momentum = np.exp(log_growth.shift(1).rolling(11, min_periods=11).sum()) - 1.0
-    base = Panel(returns)
+    # Trailing beta sums the market return row by row on a tradable panel, so that rows
+    # after ``t`` cannot move beta at ``t`` in the last place.
+    base = Panel(returns, signal_mask="investable" if mode == "legacy" else "tradable")
     characteristics = {
         "size": -np.log(positive_cap),
         "book_to_market": pit["book_equity"] / positive_cap,
